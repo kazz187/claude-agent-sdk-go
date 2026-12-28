@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -12,26 +13,41 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 const (
 	defaultMaxBufferSize     = 1024 * 1024 // 1MB buffer limit
 	minimumClaudeCodeVersion = "2.0.0"
-	sdkVersion               = "0.1.0"
+	// verbatimPromptsMinimumVersion is the first Claude Code version that
+	// honors client_composed on user messages (ClaudeAgentOptions.VerbatimPrompts).
+	verbatimPromptsMinimumVersion = "2.1.248"
+	sdkVersion                    = "0.1.0"
+
+	// sdkReadsSessionStateEnv asks the CLI for session_state_changed frames
+	// marked sdk_host_only, which Query reads to tell when the run is over
+	// and keeps out of the caller's stream. CLIs that predate it send none.
+	sdkReadsSessionStateEnv = "CLAUDE_CODE_SDK_READS_SESSION_STATE"
+	explicitClientAppEnv    = "CLAUDE_AGENT_SDK_CLIENT_APP"
+	derivedClientAppEnv     = "CLAUDE_AGENT_SDK_DERIVED_CLIENT_APP"
+
+	// cmdExeMetacharacters are rejected in resume/session id values on
+	// Windows (defense in depth against a cmd.exe hop).
+	cmdExeMetacharacters = "&|<>^%!\""
+
+	// gracefulExitTimeout is how long Close waits for the CLI to exit after
+	// stdin EOF before terminating it, so it can flush its session file.
+	gracefulExitTimeout = 5 * time.Second
 )
 
-
-// cmdLengthLimit is platform-specific command line length limit.
-var cmdLengthLimit = func() int {
-	if runtime.GOOS == "windows" {
-		return 8000
-	}
-	return 100000
-}()
+var versionRE = regexp.MustCompile(`(\d{1,9})\.(\d{1,9})\.(\d{1,9})`)
 
 // SubprocessTransport implements Transport using Claude Code CLI subprocess.
 type SubprocessTransport struct {
@@ -47,9 +63,29 @@ type SubprocessTransport struct {
 	exitError     error
 	maxBufferSize int
 	cmdArgs       []string
+	cliPath       string
 
-	mu     sync.Mutex
-	closed bool
+	// waitOnce guarantees cmd.Wait is called exactly once; waitDone is
+	// closed (and waitErr set) when it returns.
+	waitOnce   sync.Once
+	waitDone   chan struct{}
+	waitErr    error
+	stderrDone chan struct{}
+	// closing is set once Close starts, so the process exit it causes is not
+	// reported as an error.
+	closing atomic.Bool
+	// versionChecked is set once the init message has been inspected.
+	versionChecked atomic.Bool
+	// closeCh is closed when Close starts; from then on ReadMessages discards
+	// output nobody takes, so the CLI is not stuck writing to a full pipe.
+	closeCh chan struct{}
+
+	// writeMu serializes writes to stdin. It is separate from mu, because a
+	// write can block for as long as the CLI does not read: Close and the
+	// stdout reader must not wait for it.
+	writeMu sync.Mutex
+	mu      sync.Mutex
+	closed  bool
 }
 
 // NewSubprocessTransport creates a new SubprocessTransport.
@@ -60,12 +96,15 @@ func NewSubprocessTransport(prompt string, options ClaudeAgentOptions) *Subproce
 		maxBufferSize = *options.MaxBufferSize
 	}
 
-	return &SubprocessTransport{
+	t := &SubprocessTransport{
 		options:       options,
 		isStreaming:   true, // Always streaming mode
 		prompt:        prompt,
 		maxBufferSize: maxBufferSize,
+		closeCh:       make(chan struct{}),
 	}
+	t.versionChecked.Store(os.Getenv("CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK") != "")
+	return t
 }
 
 // CommandArgs returns the CLI command arguments used to launch the subprocess.
@@ -89,20 +128,34 @@ func (t *SubprocessTransport) findCLI() (string, error) {
 		return "", NewCLINotFoundError(fmt.Sprintf("Claude Code not found at: %s", t.options.CLIPath))
 	}
 
-	// Try to find claude in PATH
-	if path, err := exec.LookPath("claude"); err == nil {
-		return path, nil
-	}
-
-	// Check common locations
 	homeDir, _ := os.UserHomeDir()
-	locations := []string{
-		filepath.Join(homeDir, ".npm-global", "bin", "claude"),
-		"/usr/local/bin/claude",
-		filepath.Join(homeDir, ".local", "bin", "claude"),
-		filepath.Join(homeDir, "node_modules", ".bin", "claude"),
-		filepath.Join(homeDir, ".yarn", "bin", "claude"),
-		filepath.Join(homeDir, ".claude", "local", "claude"),
+	var locations []string
+	if runtime.GOOS == "windows" {
+		// Only a native claude.exe (CreateProcess can't run an extensionless
+		// wrapper script, and npm's claude.cmd shim is refused), and only
+		// in absolute PATH entries.
+		for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+			if !filepath.IsAbs(dir) {
+				continue
+			}
+			exe := filepath.Join(dir, "claude.exe")
+			if info, err := os.Stat(exe); err == nil && info.Mode().IsRegular() {
+				return exe, nil
+			}
+		}
+		locations = []string{filepath.Join(homeDir, ".local", "bin", "claude.exe")}
+	} else {
+		if path, err := exec.LookPath("claude"); err == nil {
+			return path, nil
+		}
+		locations = []string{
+			filepath.Join(homeDir, ".npm-global", "bin", "claude"),
+			"/usr/local/bin/claude",
+			filepath.Join(homeDir, ".local", "bin", "claude"),
+			filepath.Join(homeDir, "node_modules", ".bin", "claude"),
+			filepath.Join(homeDir, ".yarn", "bin", "claude"),
+			filepath.Join(homeDir, ".claude", "local", "claude"),
+		}
 	}
 
 	for _, loc := range locations {
@@ -111,6 +164,16 @@ func (t *SubprocessTransport) findCLI() (string, error) {
 		}
 	}
 
+	if runtime.GOOS == "windows" {
+		return "", NewCLINotFoundError(
+			"Claude Code not found. Install the native claude.exe with (PowerShell):\n" +
+				"  irm https://claude.ai/install.ps1 | iex\n" +
+				"\nOr provide the path to a claude.exe via ClaudeAgentOptions:\n" +
+				"  ClaudeAgentOptions{CLIPath: `C:\\path\\to\\claude.exe`}\n" +
+				"\n(npm install -g @anthropic-ai/claude-code produces a claude.cmd shim, " +
+				"which this SDK refuses to run on Windows.)",
+		)
+	}
 	return "", NewCLINotFoundError(
 		"Claude Code not found. Install with:\n" +
 			"  npm install -g @anthropic-ai/claude-code\n" +
@@ -121,66 +184,168 @@ func (t *SubprocessTransport) findCLI() (string, error) {
 	)
 }
 
-// buildSettingsValue builds the settings value, merging sandbox and ultracode settings if provided.
-func (t *SubprocessTransport) buildSettingsValue() (string, error) {
-	hasSettings := t.options.Settings != ""
-	hasSandbox := t.options.Sandbox != nil
-	hasUltracode := t.options.Ultracode
-
-	if !hasSettings && !hasSandbox && !hasUltracode {
-		return "", nil
-	}
-
-	// If only settings path and nothing to merge, pass through as-is
-	if hasSettings && !hasSandbox && !hasUltracode {
-		return t.options.Settings, nil
-	}
-
-	// If we have settings to merge, we need to build a JSON object
-	settingsObj := make(map[string]any)
-
-	if hasSettings {
-		settingsStr := strings.TrimSpace(t.options.Settings)
-		// Check if settings is a JSON string or a file path
-		if strings.HasPrefix(settingsStr, "{") && strings.HasSuffix(settingsStr, "}") {
-			if err := json.Unmarshal([]byte(settingsStr), &settingsObj); err != nil {
-				// If parsing fails, try reading as file
-				data, readErr := os.ReadFile(settingsStr)
-				if readErr != nil {
-					return "", fmt.Errorf("failed to parse settings: %w", err)
-				}
-				if err := json.Unmarshal(data, &settingsObj); err != nil {
-					return "", fmt.Errorf("failed to parse settings file: %w", err)
-				}
-			}
-		} else {
-			// It's a file path
-			data, err := os.ReadFile(settingsStr)
-			if err != nil {
-				return "", fmt.Errorf("failed to read settings file: %w", err)
-			}
-			if err := json.Unmarshal(data, &settingsObj); err != nil {
-				return "", fmt.Errorf("failed to parse settings file: %w", err)
+// isBatchScriptPath reports whether any component of path carries a
+// .bat/.cmd extension, using Windows path semantics on every platform.
+//
+// Every component is classified, not only the last: Win32 normalizes paths
+// in ways (. / .. collapsing, trailing dot/space trimming, NTFS stream specs)
+// that make re-deriving the effective final component unreliable, while any
+// spelling of a batch script still has to spell the .bat/.cmd component
+// somewhere.
+func isBatchScriptPath(path string) bool {
+	for _, component := range strings.Split(strings.ReplaceAll(path, `\`, "/"), "/") {
+		for _, segment := range strings.Split(component, ":") {
+			s := strings.ToLower(strings.TrimRight(segment, ". "))
+			if strings.HasSuffix(s, ".bat") || strings.HasSuffix(s, ".cmd") {
+				return true
 			}
 		}
 	}
+	return false
+}
 
-	// Merge sandbox settings
-	if hasSandbox {
-		settingsObj["sandbox"] = t.options.Sandbox
+// rejectWindowsBatchCLI refuses to execute a .bat/.cmd script as the CLI on
+// Windows: CreateProcess runs batch scripts via cmd.exe, which re-parses the
+// whole command line, so cmd.exe metacharacters inside an argument value
+// could execute injected commands (CVE-2024-27980, "BatBadBut").
+func rejectWindowsBatchCLI(cliPath string) error {
+	if runtime.GOOS != "windows" || !isBatchScriptPath(cliPath) {
+		return nil
+	}
+	return NewCLIConnectionError(fmt.Sprintf(
+		"refusing to execute batch script %q: Windows runs .bat/.cmd files via cmd.exe, "+
+			"which can execute commands injected through CLI arguments, and no reliable "+
+			"escaping for cmd.exe exists; use a native claude executable instead "+
+			"(irm https://claude.ai/install.ps1 | iex, or point CLIPath at a claude.exe)",
+		cliPath), nil)
+}
+
+// rejectWindowsCmdMetacharacters rejects cmd.exe metacharacters and newlines
+// in values commonly taken from external input (resume, session id, ...) on
+// Windows. POSIX behavior is unchanged.
+func rejectWindowsCmdMetacharacters(optionName, value string) error {
+	if runtime.GOOS != "windows" {
+		return nil
+	}
+	return checkCmdMetacharacters(optionName, value)
+}
+
+func checkCmdMetacharacters(optionName, value string) error {
+	var bad []string
+	seen := map[rune]bool{}
+	for _, r := range value {
+		if (strings.ContainsRune(cmdExeMetacharacters, r) || r == '\r' || r == '\n') && !seen[r] {
+			seen[r] = true
+			bad = append(bad, string(r))
+		}
+	}
+	if len(bad) == 0 {
+		return nil
+	}
+	sort.Strings(bad)
+	return fmt.Errorf("%s value %q contains characters that are unsafe to pass on a Windows command line: %q", optionName, value, bad)
+}
+
+// validateSkillName rejects skill names that cannot ride safely in a
+// Skill(name) rule. Names are formatted into the --allowedTools value, which
+// the CLI splits into rules on commas and spaces outside parentheses without
+// honoring escapes, so a name carrying a delimiter cannot be passed through
+// reliably. Names that tokenize cleanly but can never match are rejected too.
+func validateSkillName(name string) error {
+	if strings.TrimSpace(name) == "" {
+		return errors.New("skill names must be non-empty strings")
+	}
+	if !utf8.ValidString(name) {
+		return fmt.Errorf("invalid skill name %q: not valid UTF-8, so it can never match a skill the CLI discovered", name)
+	}
+	if name != strings.TrimSpace(name) {
+		return fmt.Errorf("invalid skill name %q: leading or trailing whitespace can never match — the Skill tool trims the invoked name", name)
+	}
+	for _, r := range name {
+		if r == '(' || r == ')' || r == ',' || r <= 0x1f || (r >= 0x7f && r <= 0x9f) || r == 0xfeff {
+			return fmt.Errorf("invalid skill name %q: parentheses, commas, control characters, and byte-order marks are not allowed; names match the skill's directory name, or 'plugin:skill' for plugin-qualified skills", name)
+		}
+	}
+	if name == "*" {
+		return errors.New("invalid skill name '*': use Skills: SkillsAll to enable every skill")
+	}
+	if strings.HasSuffix(name, ":*") || strings.HasSuffix(name, " *") {
+		return fmt.Errorf("invalid skill name %q: wildcard-suffix names are not allowed; list each skill by its exact name", name)
+	}
+	if strings.HasPrefix(name, "/") {
+		return fmt.Errorf("invalid skill name %q: skill names may not start with '/'; the Skills option takes the canonical name, not the slash-command form", name)
+	}
+	if strings.Contains(name, `\\`) {
+		return fmt.Errorf("invalid skill name %q: consecutive backslashes are not allowed — the per-rule parser collapses them, so the rule would name a different skill", name)
+	}
+	if strings.HasSuffix(name, `\`) {
+		return fmt.Errorf("invalid skill name %q: names may not end with an unpaired backslash", name)
+	}
+	return nil
+}
+
+// skillsList returns the explicit skill list from options.Skills, or nil
+// when Skills is unset or SkillsAll. It returns an error for values other
+// than nil, SkillsAll, or []string.
+func skillsList(skills any) ([]string, bool, error) {
+	switch v := skills.(type) {
+	case nil:
+		return nil, false, nil
+	case string:
+		if v == SkillsAll {
+			return nil, true, nil
+		}
+		return nil, false, fmt.Errorf("ClaudeAgentOptions.Skills must be a []string of skill names or SkillsAll (\"all\"), got %q; did you mean []string{%q}?", v, v)
+	case []string:
+		if v == nil {
+			return []string{}, false, nil
+		}
+		return v, false, nil
+	default:
+		return nil, false, fmt.Errorf("ClaudeAgentOptions.Skills must be a []string of skill names or SkillsAll (\"all\"), got %T", skills)
+	}
+}
+
+// applySkillsDefaults computes the effective allowed tools and setting
+// sources for options.Skills: SkillsAll injects the bare Skill tool, a list
+// injects Skill(name) for each entry, and SettingSources defaults to
+// user+project when unset. Returns nil sources when they stay unset.
+func (t *SubprocessTransport) applySkillsDefaults() ([]string, []string, error) {
+	allowedTools := slices.Clone(t.options.AllowedTools)
+	var settingSources []string
+	if t.options.SettingSources != nil {
+		settingSources = make([]string, len(t.options.SettingSources))
+		for i, s := range t.options.SettingSources {
+			settingSources[i] = string(s)
+		}
 	}
 
-	// Merge ultracode flag (enables multi-agent Dynamic Workflow orchestration)
-	if hasUltracode {
-		settingsObj["ultracode"] = true
+	if t.options.Skills == nil {
+		return allowedTools, settingSources, nil
 	}
-
-	data, err := json.Marshal(settingsObj)
+	list, all, err := skillsList(t.options.Skills)
 	if err != nil {
-		return "", fmt.Errorf("failed to marshal settings: %w", err)
+		return nil, nil, err
 	}
-
-	return string(data), nil
+	if all {
+		if !slices.Contains(allowedTools, "Skill") {
+			allowedTools = append(allowedTools, "Skill")
+		}
+	} else {
+		for _, name := range list {
+			if err := validateSkillName(name); err != nil {
+				return nil, nil, err
+			}
+			pattern := "Skill(" + name + ")"
+			if !slices.Contains(allowedTools, pattern) {
+				allowedTools = append(allowedTools, pattern)
+			}
+		}
+	}
+	if settingSources == nil {
+		settingSources = []string{"user", "project"}
+	}
+	return allowedTools, settingSources, nil
 }
 
 // formatBudget formats a float64 budget value removing trailing zeros.
@@ -189,123 +354,196 @@ func formatBudget(v float64) string {
 	return s
 }
 
+// flagWithValue returns flag and value as one --flag=value argument. For an
+// option the CLI declares with a value, everything after the first "=" is
+// that value, even when it is empty, begins with dashes or looks like
+// another option.
+func flagWithValue(flag, value string) string {
+	return flag + "=" + value
+}
+
+// flagAndValue returns an option and its value as one argument or two: a
+// value that begins with "-" goes out as one --flag=value argument so the
+// CLI cannot read it as an option; any other value goes out as two.
+func flagAndValue(flag, value string) []string {
+	if strings.HasPrefix(value, "-") {
+		return []string{flagWithValue(flag, value)}
+	}
+	return []string{flag, value}
+}
+
+// appendThinking appends the --thinking / --max-thinking-tokens /
+// --thinking-display flags for a ThinkingConfig.
+func appendThinking(cmd []string, tc ThinkingConfig) []string {
+	display := ""
+	switch v := tc.(type) {
+	case ThinkingConfigAdaptive:
+		cmd = append(cmd, flagWithValue("--thinking", "adaptive"))
+		display = v.Display
+	case *ThinkingConfigAdaptive:
+		if v == nil {
+			return cmd
+		}
+		cmd = append(cmd, flagWithValue("--thinking", "adaptive"))
+		display = v.Display
+	case ThinkingConfigEnabled:
+		cmd = append(cmd, flagWithValue("--max-thinking-tokens", strconv.Itoa(v.BudgetTokens)))
+		display = v.Display
+	case *ThinkingConfigEnabled:
+		if v == nil {
+			return cmd
+		}
+		cmd = append(cmd, flagWithValue("--max-thinking-tokens", strconv.Itoa(v.BudgetTokens)))
+		display = v.Display
+	case ThinkingConfigDisabled:
+		cmd = append(cmd, flagWithValue("--thinking", "disabled"))
+	case *ThinkingConfigDisabled:
+		if v != nil {
+			cmd = append(cmd, flagWithValue("--thinking", "disabled"))
+		}
+	}
+	if display != "" {
+		cmd = append(cmd, flagWithValue("--thinking-display", display))
+	}
+	return cmd
+}
+
 // buildCommand builds the CLI command with arguments.
+//
+// Option values go out as one --flag=value argument, except the fixed
+// stream-json values and where a comment says why not.
 func (t *SubprocessTransport) buildCommand() ([]string, error) {
-	cliPath, err := t.findCLI()
-	if err != nil {
-		return nil, err
+	cliPath := t.cliPath
+	if cliPath == "" {
+		var err error
+		cliPath, err = t.findCLI()
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	cmd := []string{cliPath, "--output-format", "stream-json", "--verbose"}
 
 	// Agent or system prompt (--agent takes precedence over --system-prompt)
 	if t.options.Agent != "" {
-		cmd = append(cmd, "--agent", t.options.Agent)
+		cmd = append(cmd, flagWithValue("--agent", t.options.Agent))
 		// When using --agent, allow --append-system-prompt for additional context.
-		if preset, ok := t.options.SystemPrompt.(*SystemPromptPreset); ok {
-			if preset.Type == "preset" && preset.Append != "" {
-				cmd = append(cmd, "--append-system-prompt", preset.Append)
+		if preset := asSystemPromptPreset(t.options.SystemPrompt); preset != nil && preset.Append != "" {
+			cmd = append(cmd, flagWithValue("--append-system-prompt", preset.Append))
+		}
+	} else {
+		switch sp := t.options.SystemPrompt.(type) {
+		case nil:
+			cmd = append(cmd, flagWithValue("--system-prompt", ""))
+		case string:
+			cmd = append(cmd, flagWithValue("--system-prompt", sp))
+		case *SystemPromptFile:
+			if sp == nil {
+				cmd = append(cmd, flagWithValue("--system-prompt", ""))
+			} else {
+				cmd = append(cmd, flagWithValue("--system-prompt-file", sp.Path))
+			}
+		case SystemPromptFile:
+			cmd = append(cmd, flagWithValue("--system-prompt-file", sp.Path))
+		case *SystemPromptCustom:
+			prompt := ""
+			if sp != nil {
+				prompt = sp.Prompt
+			}
+			cmd = append(cmd, flagWithValue("--system-prompt", prompt))
+		case SystemPromptCustom:
+			cmd = append(cmd, flagWithValue("--system-prompt", sp.Prompt))
+		default:
+			if preset := asSystemPromptPreset(sp); preset != nil && preset.Append != "" {
+				cmd = append(cmd, flagWithValue("--append-system-prompt", preset.Append))
 			}
 		}
-	} else if t.options.SystemPrompt == nil {
-		cmd = append(cmd, "--system-prompt", "")
-	} else if sp, ok := t.options.SystemPrompt.(string); ok {
-		cmd = append(cmd, "--system-prompt", sp)
-	} else if preset, ok := t.options.SystemPrompt.(*SystemPromptPreset); ok {
-		if preset.Type == "preset" && preset.Append != "" {
-			cmd = append(cmd, "--append-system-prompt", preset.Append)
-		}
-		if preset.ExcludeDynamicSections {
-			cmd = append(cmd, "--exclude-dynamic-sections")
-		}
-	} else if file, ok := t.options.SystemPrompt.(*SystemPromptFile); ok {
-		if file.Path != "" {
-			cmd = append(cmd, "--system-prompt-file", file.Path)
-		}
-	}
-
-	// Session ID
-	if t.options.SessionID != "" {
-		cmd = append(cmd, "--session-id", t.options.SessionID)
-	}
-
-	// Task budget
-	if t.options.TaskBudget != nil {
-		cmd = append(cmd, "--task-budget", strconv.Itoa(t.options.TaskBudget.Total))
 	}
 
 	// Handle tools option (base set of tools)
 	if t.options.Tools != nil {
 		switch tools := t.options.Tools.(type) {
 		case []string:
-			if len(tools) == 0 {
-				cmd = append(cmd, "--tools", "")
-			} else {
-				cmd = append(cmd, "--tools", strings.Join(tools, ","))
-			}
-		case *ToolsPreset:
+			// An empty list gives "--tools=", which disables all tools
+			cmd = append(cmd, flagWithValue("--tools", strings.Join(tools, ",")))
+		case *ToolsPreset, ToolsPreset:
 			// 'claude_code' preset maps to 'default'
-			cmd = append(cmd, "--tools", "default")
+			cmd = append(cmd, flagWithValue("--tools", "default"))
 		}
 	}
 
-	// Allowed tools
-	if len(t.options.AllowedTools) > 0 {
-		cmd = append(cmd, "--allowedTools", strings.Join(t.options.AllowedTools, ","))
+	effectiveAllowedTools, effectiveSettingSources, err := t.applySkillsDefaults()
+	if err != nil {
+		return nil, err
 	}
 
-	// Max turns
+	if len(effectiveAllowedTools) > 0 {
+		cmd = append(cmd, flagWithValue("--allowedTools", strings.Join(effectiveAllowedTools, ",")))
+	}
+
 	if t.options.MaxTurns != nil {
-		cmd = append(cmd, "--max-turns", strconv.Itoa(*t.options.MaxTurns))
+		cmd = append(cmd, flagWithValue("--max-turns", strconv.Itoa(*t.options.MaxTurns)))
 	}
 
 	// Max budget (formatted without trailing zeros)
 	if t.options.MaxBudgetUSD != nil {
-		cmd = append(cmd, "--max-budget-usd", formatBudget(*t.options.MaxBudgetUSD))
+		cmd = append(cmd, flagWithValue("--max-budget-usd", formatBudget(*t.options.MaxBudgetUSD)))
 	}
 
-	// Disallowed tools
 	if len(t.options.DisallowedTools) > 0 {
-		cmd = append(cmd, "--disallowedTools", strings.Join(t.options.DisallowedTools, ","))
+		cmd = append(cmd, flagWithValue("--disallowedTools", strings.Join(t.options.DisallowedTools, ",")))
 	}
 
-	// Model
+	if t.options.TaskBudget != nil {
+		cmd = append(cmd, flagWithValue("--task-budget", strconv.Itoa(t.options.TaskBudget.Total)))
+	}
+
 	if t.options.Model != "" {
-		cmd = append(cmd, "--model", t.options.Model)
+		cmd = append(cmd, flagWithValue("--model", t.options.Model))
 	}
 
-	// Fallback model
 	if t.options.FallbackModel != "" {
-		cmd = append(cmd, "--fallback-model", t.options.FallbackModel)
+		cmd = append(cmd, flagWithValue("--fallback-model", t.options.FallbackModel))
 	}
 
-	// Betas
 	if len(t.options.Betas) > 0 {
 		betaStrs := make([]string, len(t.options.Betas))
 		for i, b := range t.options.Betas {
 			betaStrs[i] = string(b)
 		}
-		cmd = append(cmd, "--betas", strings.Join(betaStrs, ","))
+		cmd = append(cmd, flagWithValue("--betas", strings.Join(betaStrs, ",")))
 	}
 
-	// Permission prompt tool name
 	if t.options.PermissionPromptToolName != "" {
-		cmd = append(cmd, "--permission-prompt-tool", t.options.PermissionPromptToolName)
+		cmd = append(cmd, flagWithValue("--permission-prompt-tool", t.options.PermissionPromptToolName))
 	}
 
-	// Permission mode
 	if t.options.PermissionMode != "" {
-		cmd = append(cmd, "--permission-mode", string(t.options.PermissionMode))
+		cmd = append(cmd, flagWithValue("--permission-mode", string(t.options.PermissionMode)))
 	}
 
-	// Continue conversation
-	if t.options.ContinueConversation {
+	// With a SessionStore, the store decides what to continue: a session it
+	// has was already rewritten to --resume before spawn. Otherwise start
+	// fresh rather than continue a local transcript the store never saw.
+	if t.options.ContinueConversation && t.options.SessionStore == nil {
 		cmd = append(cmd, "--continue")
 	}
 
-	// Resume
+	// The CLI declares --resume with an optional value, so as two arguments
+	// a dash-leading value would not be bound to the flag at all; the
+	// --flag=value form always binds it.
 	if t.options.Resume != "" {
-		cmd = append(cmd, "--resume", t.options.Resume)
+		if err := rejectWindowsCmdMetacharacters("Resume", t.options.Resume); err != nil {
+			return nil, err
+		}
+		cmd = append(cmd, flagWithValue("--resume", t.options.Resume))
+	}
+
+	if t.options.SessionID != "" {
+		if err := rejectWindowsCmdMetacharacters("SessionID", t.options.SessionID); err != nil {
+			return nil, err
+		}
+		cmd = append(cmd, flagWithValue("--session-id", t.options.SessionID))
 	}
 
 	// Settings (with sandbox merged)
@@ -314,18 +552,26 @@ func (t *SubprocessTransport) buildCommand() ([]string, error) {
 		return nil, err
 	}
 	if settingsValue != "" {
+		// Two arguments: Claude Code 2.0.69 and earlier ignore
+		// "--settings=<value>". A value starting with "-" can only be a file
+		// path, so "./" keeps the same file and stops it being read as an option.
+		if strings.HasPrefix(settingsValue, "-") {
+			settingsValue = "./" + settingsValue
+		}
 		cmd = append(cmd, "--settings", settingsValue)
 	}
 
-	// Add dirs
 	for _, dir := range t.options.AddDirs {
-		cmd = append(cmd, "--add-dir", dir)
+		cmd = append(cmd, flagWithValue("--add-dir", dir))
 	}
 
 	// MCP servers (strip SDK server instances before passing to CLI)
 	if len(t.options.McpServers) > 0 {
 		serversForCLI := make(map[string]*McpServerConfig)
 		for name, config := range t.options.McpServers {
+			if config == nil {
+				continue
+			}
 			if config.Type == McpServerTypeSDK {
 				// For SDK servers, only pass type and name
 				serversForCLI[name] = &McpServerConfig{
@@ -341,88 +587,117 @@ func (t *SubprocessTransport) buildCommand() ([]string, error) {
 			if err != nil {
 				return nil, fmt.Errorf("failed to marshal MCP config: %w", err)
 			}
+			// Two arguments; the JSON begins with "{", so the CLI cannot
+			// read it as an option.
 			cmd = append(cmd, "--mcp-config", string(data))
 		}
 	} else if t.options.McpServersPath != "" {
-		cmd = append(cmd, "--mcp-config", t.options.McpServersPath)
+		cmd = append(cmd, flagAndValue("--mcp-config", t.options.McpServersPath)...)
 	}
 
-	// Include partial messages
 	if t.options.IncludePartialMessages {
 		cmd = append(cmd, "--include-partial-messages")
 	}
 
-	// Fork session
+	if t.options.IncludeHookEvents {
+		cmd = append(cmd, "--include-hook-events")
+	}
+
+	if t.options.StrictMcpConfig {
+		cmd = append(cmd, "--strict-mcp-config")
+	}
+
 	if t.options.ForkSession {
 		cmd = append(cmd, "--fork-session")
 	}
 
+	if t.options.ResumeSessionAt != "" {
+		if err := rejectWindowsCmdMetacharacters("ResumeSessionAt", t.options.ResumeSessionAt); err != nil {
+			return nil, err
+		}
+		cmd = append(cmd, flagWithValue("--resume-session-at", t.options.ResumeSessionAt))
+	}
+
+	// Pointer check, not emptiness: an empty string is forwarded so the CLI
+	// rejects it as a malformed declaration instead of the SDK silently
+	// disarming the guard the caller believes is armed.
+	if t.options.ResumeDropsTurn != nil {
+		if err := rejectWindowsCmdMetacharacters("ResumeDropsTurn", *t.options.ResumeDropsTurn); err != nil {
+			return nil, err
+		}
+		cmd = append(cmd, flagWithValue("--resume-drops-turn", *t.options.ResumeDropsTurn))
+	}
+
+	if t.options.SessionStore != nil {
+		cmd = append(cmd, "--session-mirror")
+	}
+
 	// Agents are sent via initialize request, not CLI flag
 
-	// Setting sources — omit flag entirely when empty (empty string causes CLI to
-	// misparse subsequent flags; see python SDK #778).
-	if len(t.options.SettingSources) > 0 {
-		sources := make([]string, len(t.options.SettingSources))
-		for i, s := range t.options.SettingSources {
-			sources[i] = string(s)
-		}
-		cmd = append(cmd, "--setting-sources", strings.Join(sources, ","))
+	// Setting sources: nil leaves the CLI default; an empty slice passes
+	// "--setting-sources=" to disable all filesystem settings.
+	if effectiveSettingSources != nil {
+		cmd = append(cmd, flagWithValue("--setting-sources", strings.Join(effectiveSettingSources, ",")))
 	}
 
-	// Plugins
 	for _, plugin := range t.options.Plugins {
-		if plugin.Type == "local" {
-			cmd = append(cmd, "--plugin-dir", plugin.Path)
+		if plugin == nil {
+			continue
 		}
+		if plugin.Type != "local" {
+			return nil, fmt.Errorf("unsupported plugin type: %s", plugin.Type)
+		}
+		cmd = append(cmd, flagWithValue("--plugin-dir", plugin.Path))
 	}
 
-	// Extra args
-	for flag, value := range t.options.ExtraArgs {
+	// Extra args (sorted for a deterministic command line). Two arguments
+	// unless dash-leading: ExtraArgs may name a flag declared without a
+	// value, and the CLI rejects "--flag=value" for those.
+	extraFlags := make([]string, 0, len(t.options.ExtraArgs))
+	for flag := range t.options.ExtraArgs {
+		extraFlags = append(extraFlags, flag)
+	}
+	sort.Strings(extraFlags)
+	for _, flag := range extraFlags {
+		if flag == "settings" && t.mergesSettings() {
+			// buildSettingsValue handles it; a second --settings flag would
+			// replace its value.
+			continue
+		}
+		value := t.options.ExtraArgs[flag]
 		if value == nil {
 			cmd = append(cmd, "--"+flag)
 		} else {
-			cmd = append(cmd, "--"+flag, *value)
+			cmd = append(cmd, flagAndValue("--"+flag, *value)...)
 		}
 	}
 
-	// Resolve thinking config → --thinking / --max-thinking-tokens
-	// `Thinking` takes precedence over the deprecated `MaxThinkingTokens`.
-	// Adaptive/Disabled use the `--thinking` flag; Enabled uses budget tokens.
+	// Resolve thinking config → --thinking / --max-thinking-tokens.
+	// Thinking takes precedence over the deprecated MaxThinkingTokens.
 	if t.options.Thinking != nil {
-		switch tc := t.options.Thinking.(type) {
-		case ThinkingConfigAdaptive:
-			cmd = append(cmd, "--thinking", "adaptive")
-		case ThinkingConfigEnabled:
-			cmd = append(cmd, "--max-thinking-tokens", strconv.Itoa(tc.BudgetTokens))
-		case ThinkingConfigDisabled:
-			cmd = append(cmd, "--thinking", "disabled")
-		}
+		cmd = appendThinking(cmd, t.options.Thinking)
 	} else if t.options.MaxThinkingTokens != nil {
-		cmd = append(cmd, "--max-thinking-tokens", strconv.Itoa(*t.options.MaxThinkingTokens))
+		cmd = append(cmd, flagWithValue("--max-thinking-tokens", strconv.Itoa(*t.options.MaxThinkingTokens)))
 	}
 
-	// Effort
 	if t.options.Effort != nil {
-		cmd = append(cmd, "--effort", *t.options.Effort)
+		cmd = append(cmd, flagWithValue("--effort", *t.options.Effort))
 	}
 
 	// Output format (JSON schema)
-	if t.options.OutputFormat != nil {
-		if t.options.OutputFormat.Type == "json_schema" {
-			if t.options.OutputFormat.Schema != nil {
-				schemaData, err := json.Marshal(t.options.OutputFormat.Schema)
-				if err != nil {
-					return nil, fmt.Errorf("failed to marshal JSON schema: %w", err)
-				}
-				cmd = append(cmd, "--json-schema", string(schemaData))
-			}
+	if t.options.OutputFormat != nil && t.options.OutputFormat.Type == "json_schema" && t.options.OutputFormat.Schema != nil {
+		schemaData, err := json.Marshal(t.options.OutputFormat.Schema)
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal JSON schema: %w", err)
 		}
+		cmd = append(cmd, flagWithValue("--json-schema", string(schemaData)))
 	}
 
-	// Worktree
+	// Worktree (Go SDK extension). --worktree takes an optional value, so
+	// the name must be bound with "=".
 	if t.options.Worktree != nil {
 		if *t.options.Worktree != "" {
-			cmd = append(cmd, "--worktree", *t.options.Worktree)
+			cmd = append(cmd, flagWithValue("--worktree", *t.options.Worktree))
 		} else {
 			cmd = append(cmd, "--worktree")
 		}
@@ -434,6 +709,94 @@ func (t *SubprocessTransport) buildCommand() ([]string, error) {
 	return cmd, nil
 }
 
+// asSystemPromptPreset returns sp as a *SystemPromptPreset if it is one.
+func asSystemPromptPreset(sp any) *SystemPromptPreset {
+	switch v := sp.(type) {
+	case *SystemPromptPreset:
+		if v != nil && v.Type == "preset" {
+			return v
+		}
+	case SystemPromptPreset:
+		if v.Type == "preset" {
+			return &v
+		}
+	}
+	return nil
+}
+
+// buildEnv builds the subprocess environment.
+//
+//   - CLAUDECODE is filtered out so SDK-spawned subprocesses don't think
+//     they're running inside a Claude Code parent.
+//   - CLAUDE_CODE_ENTRYPOINT defaults to "sdk-go" but is overridable by the
+//     inherited env or options.Env.
+//   - CLAUDE_AGENT_SDK_VERSION is always set by the SDK.
+//   - CLAUDE_AGENT_SDK_CLIENT_APP is set from options.ClientApp (wins over
+//     options.Env); an inherited derived app label is dropped.
+//   - CLAUDE_CODE_SDK_READS_SESSION_STATE=1 asks for the session state frames
+//     Query reads, unless the caller chose a value.
+func (t *SubprocessTransport) buildEnv() []string {
+	env := make(map[string]string, len(os.Environ())+len(t.options.Env)+6)
+	var order []string
+	set := func(k, v string) {
+		if _, ok := env[k]; !ok {
+			order = append(order, k)
+		}
+		env[k] = v
+	}
+	for _, kv := range os.Environ() {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok || k == "CLAUDECODE" {
+			continue
+		}
+		set(k, v)
+	}
+	if _, ok := env["CLAUDE_CODE_ENTRYPOINT"]; !ok {
+		set("CLAUDE_CODE_ENTRYPOINT", "sdk-go")
+	}
+	envKeys := make([]string, 0, len(t.options.Env))
+	for k := range t.options.Env {
+		envKeys = append(envKeys, k)
+	}
+	sort.Strings(envKeys)
+	for _, k := range envKeys {
+		set(k, t.options.Env[k])
+	}
+	set("CLAUDE_AGENT_SDK_VERSION", sdkVersion)
+
+	// A label from an outer SDK session names that session's app.
+	delete(env, derivedClientAppEnv)
+	if t.options.ClientApp != nil {
+		set(explicitClientAppEnv, *t.options.ClientApp)
+	}
+
+	hasSessionStateKey := false
+	for k := range env {
+		if strings.EqualFold(k, sdkReadsSessionStateEnv) {
+			hasSessionStateKey = true
+			break
+		}
+	}
+	if !hasSessionStateKey {
+		set(sdkReadsSessionStateEnv, "1")
+	}
+
+	if t.options.EnableFileCheckpointing {
+		set("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING", "true")
+	}
+	if t.options.Cwd != "" {
+		set("PWD", t.options.Cwd)
+	}
+
+	out := make([]string, 0, len(order))
+	for _, k := range order {
+		if v, ok := env[k]; ok {
+			out = append(out, k+"="+v)
+		}
+	}
+	return out
+}
+
 // Connect starts the subprocess and prepares for communication.
 func (t *SubprocessTransport) Connect(ctx context.Context) error {
 	t.mu.Lock()
@@ -443,48 +806,19 @@ func (t *SubprocessTransport) Connect(ctx context.Context) error {
 		return ErrAlreadyConnected
 	}
 
-	// Check Claude version (optional)
-	if os.Getenv("CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK") == "" {
-		t.checkClaudeVersion(ctx)
+	cliPath, err := t.findCLI()
+	if err != nil {
+		return err
 	}
+	// Validate the resolved CLI before spawning it.
+	if err := rejectWindowsBatchCLI(cliPath); err != nil {
+		return err
+	}
+	t.cliPath = cliPath
 
 	cmdArgs, err := t.buildCommand()
 	if err != nil {
 		return err
-	}
-
-	// Build environment.
-	// - Filter out CLAUDECODE so SDK-spawned subprocesses don't think they're
-	//   running inside a Claude Code parent (python SDK #732 / #573).
-	// - CLAUDE_CODE_ENTRYPOINT defaults to "sdk-go" but is overridable by
-	//   the inherited env or options.Env (python SDK #686).
-	// - CLAUDE_AGENT_SDK_VERSION is always set by the SDK.
-	hasEntrypoint := false
-	env := make([]string, 0, len(os.Environ())+len(t.options.Env)+2)
-	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "CLAUDECODE=") {
-			continue
-		}
-		if strings.HasPrefix(kv, "CLAUDE_CODE_ENTRYPOINT=") {
-			hasEntrypoint = true
-		}
-		env = append(env, kv)
-	}
-	if !hasEntrypoint {
-		env = append(env, "CLAUDE_CODE_ENTRYPOINT=sdk-go")
-	}
-	for k, v := range t.options.Env {
-		env = append(env, k+"="+v)
-	}
-	env = append(env, "CLAUDE_AGENT_SDK_VERSION="+sdkVersion)
-
-	// Enable file checkpointing if requested
-	if t.options.EnableFileCheckpointing {
-		env = append(env, "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=true")
-	}
-
-	if t.options.Cwd != "" {
-		env = append(env, "PWD="+t.options.Cwd)
 	}
 
 	// Store command args for retrieval by library consumers
@@ -493,7 +827,7 @@ func (t *SubprocessTransport) Connect(ctx context.Context) error {
 
 	t.cmd = exec.CommandContext(ctx, cmdArgs[0], cmdArgs[1:]...)
 	setProcGroup(t.cmd)
-	t.cmd.Env = env
+	t.cmd.Env = t.buildEnv()
 	if t.options.Cwd != "" {
 		t.cmd.Dir = t.options.Cwd
 	}
@@ -509,18 +843,12 @@ func (t *SubprocessTransport) Connect(ctx context.Context) error {
 		return NewCLIConnectionError("failed to create stdout pipe", err2)
 	}
 
-	// Setup stderr
-	shouldPipeStderr := t.options.StderrCallback != nil
-	if _, ok := t.options.ExtraArgs["debug-to-stderr"]; ok {
-		shouldPipeStderr = true
-	}
-
-	if shouldPipeStderr {
+	// Pipe stderr only when the caller registered a callback.
+	if t.options.StderrCallback != nil {
 		t.stderr, err2 = t.cmd.StderrPipe()
 		if err2 != nil {
 			return NewCLIConnectionError("failed to create stderr pipe", err2)
 		}
-		go t.handleStderr()
 	}
 
 	if err := t.cmd.Start(); err != nil {
@@ -529,180 +857,432 @@ func (t *SubprocessTransport) Connect(ctx context.Context) error {
 				return NewCLIConnectionError(fmt.Sprintf("working directory does not exist: %s", t.options.Cwd), err)
 			}
 		}
+		if errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+			return NewCLINotFoundError(fmt.Sprintf("Claude Code not found at: %s", cliPath))
+		}
 		return NewCLIConnectionError("failed to start Claude Code", err)
+	}
+
+	t.waitDone = make(chan struct{})
+	if t.stderr != nil {
+		t.stderrDone = make(chan struct{})
+		go t.handleStderr(t.stderr, t.stderrDone)
 	}
 
 	t.ready = true
 	return nil
 }
 
-// handleStderr reads stderr and invokes callbacks.
-func (t *SubprocessTransport) handleStderr() {
-	if t.stderr == nil {
-		return
-	}
+// startWait calls cmd.Wait exactly once and returns a channel closed when it
+// returns. exec.Cmd.Wait must not be called concurrently.
+func (t *SubprocessTransport) startWait() <-chan struct{} {
+	t.waitOnce.Do(func() {
+		go func() {
+			t.waitErr = t.cmd.Wait()
+			close(t.waitDone)
+		}()
+	})
+	return t.waitDone
+}
 
-	scanner := bufio.NewScanner(t.stderr)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if line == "" {
-			continue
+// exitCode returns the process exit code once waitDone is closed.
+func (t *SubprocessTransport) exitCode() int {
+	if t.waitErr == nil {
+		return 0
+	}
+	var exitErr *exec.ExitError
+	if errors.As(t.waitErr, &exitErr) {
+		return exitErr.ExitCode()
+	}
+	return -1
+}
+
+// lineReader reads newline-terminated lines of any length, bounding a single
+// line at maxLen bytes.
+type lineReader struct {
+	r      *bufio.Reader
+	maxLen int
+	buf    []byte
+}
+
+var errLineTooLong = errors.New("line exceeds maximum buffer size")
+
+// next returns the next line without its trailing newline. At EOF it
+// returns the trailing partial line (if any) with io.EOF. A line longer
+// than maxLen is returned (truncated to the bytes read so far) with
+// errLineTooLong.
+func (lr *lineReader) next() ([]byte, error) {
+	lr.buf = lr.buf[:0]
+	for {
+		chunk, err := lr.r.ReadSlice('\n')
+		lr.buf = append(lr.buf, chunk...)
+		if len(lr.buf) > lr.maxLen+1 {
+			return lr.buf, errLineTooLong
 		}
-		if t.options.StderrCallback != nil {
-			t.options.StderrCallback(line)
+		switch {
+		case err == nil:
+			return bytes.TrimSuffix(lr.buf, []byte("\n")), nil
+		case errors.Is(err, bufio.ErrBufferFull):
+			continue
+		default:
+			return lr.buf, err
 		}
 	}
 }
 
-// Write sends data to the transport.
+// handleStderr reads stderr and invokes the callback once per line. A
+// callback that panics does not stop later lines from being delivered, and a
+// producer that never emits a newline is flushed as a partial line once it
+// exceeds the buffer limit.
+func (t *SubprocessTransport) handleStderr(stderr io.Reader, done chan struct{}) {
+	defer close(done)
+	emit := func(line []byte) {
+		s := strings.TrimRight(string(line), " \t\r\n")
+		if s == "" || t.options.StderrCallback == nil {
+			return
+		}
+		defer func() {
+			if r := recover(); r != nil {
+				logger().Debug("claudeagent: stderr callback panicked; continuing", "panic", r)
+			}
+		}()
+		t.options.StderrCallback(s)
+	}
+
+	// The pipe yields chunks, not lines: frame the lines here. A pending
+	// partial line is flushed once it exceeds the buffer limit, and the last
+	// partial line is delivered when the stream ends.
+	buf := make([]byte, 64*1024)
+	var pending []byte
+	for {
+		n, err := stderr.Read(buf)
+		chunk := buf[:n]
+		for len(chunk) > 0 {
+			i := bytes.IndexByte(chunk, '\n')
+			if i < 0 {
+				pending = append(pending, chunk...)
+				break
+			}
+			pending = append(pending, chunk[:i]...)
+			emit(pending)
+			pending = pending[:0]
+			chunk = chunk[i+1:]
+		}
+		if len(pending) > t.maxBufferSize {
+			emit(pending)
+			pending = pending[:0]
+		}
+		if err != nil {
+			emit(pending)
+			return
+		}
+	}
+}
+
+// Write sends data to the transport. Close interrupts a write that is blocked
+// because the CLI does not read its input.
 func (t *SubprocessTransport) Write(ctx context.Context, data string) error {
-	t.mu.Lock()
-	defer t.mu.Unlock()
+	t.writeMu.Lock()
+	defer t.writeMu.Unlock()
 
-	if !t.ready || t.stdin == nil {
-		return NewCLIConnectionError("transport is not ready for writing", nil)
-	}
-
-	if t.cmd != nil && t.cmd.ProcessState != nil && t.cmd.ProcessState.Exited() {
-		return NewCLIConnectionError(fmt.Sprintf("cannot write to terminated process (exit code: %d)", t.cmd.ProcessState.ExitCode()), nil)
-	}
-
-	if t.exitError != nil {
-		return NewCLIConnectionError(fmt.Sprintf("cannot write to process that exited with error: %v", t.exitError), nil)
-	}
-
-	_, err := t.stdin.Write([]byte(data))
+	stdin, err := t.writableStdin()
 	if err != nil {
+		return err
+	}
+	if _, err := stdin.Write([]byte(data)); err != nil {
+		t.mu.Lock()
+		defer t.mu.Unlock()
 		t.ready = false
 		t.exitError = NewCLIConnectionError("failed to write to process stdin", err)
 		return t.exitError
 	}
-
 	return nil
 }
 
+// writableStdin returns stdin, or an error if the process cannot be written to.
+func (t *SubprocessTransport) writableStdin() (io.Writer, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if !t.ready || t.stdin == nil {
+		return nil, NewCLIConnectionError("transport is not ready for writing", nil)
+	}
+
+	if t.waitDone != nil {
+		select {
+		case <-t.waitDone:
+			return nil, NewCLIConnectionError(fmt.Sprintf("cannot write to terminated process (exit code: %d)", t.exitCode()), nil)
+		default:
+		}
+	}
+
+	if t.exitError != nil {
+		return nil, NewCLIConnectionError(fmt.Sprintf("cannot write to process that exited with error: %v", t.exitError), t.exitError)
+	}
+
+	return t.stdin, nil
+}
+
 // ReadMessages returns channels for messages and errors.
+//
+// The CLI writes NDJSON: one message per line. Blank lines and non-JSON lines
+// (e.g. "[SandboxDebug] ...") are skipped. A line that looks like JSON but
+// does not parse, or a line larger than the buffer limit, is a fatal error.
+// When stdout ends, a non-zero process exit is reported as a *ProcessError
+// (unless Close caused it). Errors are sent after every message before them.
 func (t *SubprocessTransport) ReadMessages(ctx context.Context) (<-chan json.RawMessage, <-chan error) {
 	msgChan := make(chan json.RawMessage, 100)
 	errChan := make(chan error, 1)
+
+	t.mu.Lock()
+	stdout := t.stdout
+	t.mu.Unlock()
 
 	go func() {
 		defer close(msgChan)
 		defer close(errChan)
 
-		if t.stdout == nil {
-			errChan <- NewCLIConnectionError("not connected", nil)
+		if stdout == nil {
+			if !t.closing.Load() {
+				errChan <- NewCLIConnectionError("not connected", nil)
+			}
 			return
 		}
 
-		scanner := bufio.NewScanner(t.stdout)
-		scanner.Buffer(make([]byte, t.maxBufferSize), t.maxBufferSize)
-
-		var jsonBuffer strings.Builder
-
-		for scanner.Scan() {
+		send := func(msg json.RawMessage) bool {
 			select {
-			case <-ctx.Done():
-				return
+			case msgChan <- msg:
+				return true
 			default:
 			}
-
-			line := strings.TrimSpace(scanner.Text())
-			if line == "" {
-				continue
+			select {
+			case msgChan <- msg:
+				return true
+			case <-t.closeCh:
+				return true // discard, and read on until the CLI exits
+			case <-ctx.Done():
+				return false
 			}
-
-			// Skip non-JSON lines (e.g. [SandboxDebug]) when not mid-parse —
-			// otherwise they corrupt the buffer (python SDK #723 / #347).
-			if jsonBuffer.Len() == 0 && !strings.HasPrefix(line, "{") {
-				continue
+		}
+		fail := func(err error) {
+			if t.closing.Load() || ctx.Err() != nil {
+				return
 			}
+			errChan <- err
+		}
 
-			// Accumulate lines and try to parse
-			jsonBuffer.WriteString(line)
-
-			if jsonBuffer.Len() > t.maxBufferSize {
-				errChan <- NewJSONDecodeError(
+		lr := &lineReader{r: bufio.NewReaderSize(stdout, 64*1024), maxLen: t.maxBufferSize}
+		for {
+			line, err := lr.next()
+			if errors.Is(err, errLineTooLong) {
+				fail(NewJSONDecodeError(
 					fmt.Sprintf("JSON message exceeded maximum buffer size of %d bytes", t.maxBufferSize),
-					nil,
-					jsonBuffer.String(),
-				)
-				jsonBuffer.Reset()
-				continue
+					fmt.Errorf("buffer size %d exceeds limit %d", len(line), t.maxBufferSize),
+					truncateForError(line),
+				))
+				return
 			}
-
-			raw := []byte(jsonBuffer.String())
-			if json.Valid(raw) {
-				jsonBuffer.Reset()
-				select {
-				case msgChan <- json.RawMessage(raw):
-				case <-ctx.Done():
+			if err != nil {
+				// EOF or read error. The CLI terminates every message with
+				// "\n", so a residual tail is either a producer that omits
+				// the final newline (keep it) or one cut off mid-write
+				// (unrecoverable — drop it).
+				if data, perr := parseStdoutLine(line); perr == nil && data != nil {
+					t.checkClaudeVersion(data)
+					if !send(data) {
+						return
+					}
+				}
+				if !errors.Is(err, io.EOF) && !t.closing.Load() {
+					fail(NewCLIConnectionError("error reading stdout", err))
 					return
 				}
+				break
 			}
-			// If JSON is not valid yet, keep accumulating (speculative parsing)
+			data, perr := parseStdoutLine(line)
+			if perr != nil {
+				fail(perr)
+				return
+			}
+			if data == nil {
+				continue
+			}
+			t.checkClaudeVersion(data)
+			if !send(data) {
+				return
+			}
 		}
 
-		if err := scanner.Err(); err != nil {
-			errChan <- NewCLIConnectionError("error reading stdout", err)
+		if t.closing.Load() || ctx.Err() != nil {
+			return
 		}
-
-		// NOTE: Do NOT call cmd.Wait() here. Close() already calls cmd.Wait()
-		// and Go's exec.Cmd.Wait() uses an internal unbuffered ctxResult
-		// channel that only delivers one value. If two goroutines call
-		// cmd.Wait() concurrently, one blocks forever on <-c.ctxResult.
+		// Let the stderr reader drain before Wait closes its pipe.
+		if t.stderrDone != nil {
+			select {
+			case <-t.stderrDone:
+			case <-time.After(2 * time.Second):
+			}
+		}
+		select {
+		case <-t.startWait():
+		case <-ctx.Done():
+			return
+		}
+		if code := t.exitCode(); code != 0 {
+			pe := NewProcessError(fmt.Sprintf("Command failed with exit code %d", code), code, "Check stderr output for details")
+			t.mu.Lock()
+			t.exitError = pe
+			t.mu.Unlock()
+			fail(pe)
+		}
 	}()
 
 	return msgChan, errChan
 }
 
+// parseStdoutLine parses one complete line of the CLI's NDJSON stdout.
+// Returns nil for lines that carry no message (blank or non-JSON lines).
+func parseStdoutLine(line []byte) (json.RawMessage, error) {
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, nil
+	}
+	if !json.Valid(trimmed) {
+		var v any
+		err := json.Unmarshal(trimmed, &v)
+		return nil, NewJSONDecodeError(
+			fmt.Sprintf("failed to decode JSON: %s", truncateForError(trimmed)),
+			err, string(trimmed))
+	}
+	out := make(json.RawMessage, len(trimmed))
+	copy(out, trimmed)
+	return out, nil
+}
+
+func truncateForError(b []byte) string {
+	const max = 100
+	if len(b) <= max {
+		return string(b)
+	}
+	return string(b[:max]) + "..."
+}
+
+// versionAtLeast reports whether version (X.Y.Z prefix) is >= minimum.
+func versionAtLeast(version, minimum string) bool {
+	m := versionRE.FindStringSubmatch(version)
+	if m == nil {
+		return false
+	}
+	return compareVersions(m[1]+"."+m[2]+"."+m[3], minimum) >= 0
+}
+
+// checkClaudeVersion warns if the CLI's first system/init message shows it is
+// an old version. The version comes from the running CLI rather than from a
+// separate "claude -v" process.
+func (t *SubprocessTransport) checkClaudeVersion(data json.RawMessage) {
+	if t.versionChecked.Load() {
+		return
+	}
+	var init struct {
+		Type              string `json:"type"`
+		Subtype           string `json:"subtype"`
+		ClaudeCodeVersion any    `json:"claude_code_version"`
+	}
+	if err := json.Unmarshal(data, &init); err != nil || init.Type != "system" || init.Subtype != "init" {
+		return
+	}
+	t.versionChecked.Store(true)
+
+	version, _ := init.ClaudeCodeVersion.(string)
+	match := versionRE.FindString(version)
+	if match == "" {
+		logger().Warn(fmt.Sprintf(
+			"claudeagent: Claude Code at %s is too old to report its version, and may be unsupported in the Agent SDK. Minimum required version is %s. Some features may not work correctly.",
+			t.cliPath, minimumClaudeCodeVersion))
+	} else if compareVersions(match, minimumClaudeCodeVersion) < 0 {
+		logger().Warn(fmt.Sprintf(
+			"claudeagent: Claude Code version %s is unsupported in the Agent SDK. Minimum required version is %s. Some features may not work correctly.",
+			match, minimumClaudeCodeVersion))
+	}
+	if t.options.VerbatimPrompts && (match == "" || !versionAtLeast(match, verbatimPromptsMinimumVersion)) {
+		v := version
+		if v == "" {
+			v = "unknown"
+		}
+		logger().Warn(fmt.Sprintf(
+			"claudeagent: VerbatimPrompts is enabled, but Claude Code version %s at %s ignores it: prompts will still have @path mentions expanded and slash commands dispatched. Claude Code %s or later is required.",
+			v, t.cliPath, verbatimPromptsMinimumVersion))
+	}
+}
+
 // Close closes the transport and cleans up resources.
+//
+// It closes stdin and gives the CLI a grace period to exit on its own (so it
+// can flush its session file), then terminates the whole process group
+// (including grandchildren spawned by Claude's Task tool), escalating to
+// SIGKILL if needed.
 func (t *SubprocessTransport) Close() error {
 	t.mu.Lock()
-	defer t.mu.Unlock()
-
 	if t.closed {
+		t.mu.Unlock()
 		return nil
 	}
 	t.closed = true
+	t.closing.Store(true)
+	close(t.closeCh)
 	t.ready = false
 
-	// Close stdin
 	if t.stdin != nil {
 		t.stdin.Close()
 		t.stdin = nil
 	}
+	cmd := t.cmd
+	waitDone := t.waitDone
+	stdout, stderr := t.stdout, t.stderr
+	t.stdout, t.stderr = nil, nil
+	t.mu.Unlock()
 
-	// Close stderr first so handleStderr goroutine exits.
-	if t.stderr != nil {
-		t.stderr.Close()
-		t.stderr = nil
-	}
-
-	// Close stdout BEFORE killing the process. This immediately unblocks
-	// any goroutine blocked on scanner.Scan() reading from the pipe
-	// (e.g. the ReadMessages goroutine). Without this, the pipe stays
-	// open if child processes inherited it, causing cmd.Wait() to hang.
-	if t.stdout != nil {
-		t.stdout.Close()
-		t.stdout = nil
-	}
-
-	// Terminate entire process group (including grandchildren spawned by Claude's Task tool)
-	if t.cmd != nil && t.cmd.Process != nil {
-		killProcessGroup(t.cmd.Process.Pid)
-
-		// Wait with timeout — SIGKILL fallback
-		done := make(chan error, 1)
-		go func() { done <- t.cmd.Wait() }()
-		select {
-		case <-done:
-		case <-time.After(10 * time.Second):
-			forceKillProcessGroup(t.cmd.Process.Pid)
-			<-done
+	closePipes := func() {
+		// Closing stdout/stderr unblocks readers even if grandchildren still
+		// hold the write ends.
+		if stderr != nil {
+			stderr.Close()
+		}
+		if stdout != nil {
+			stdout.Close()
 		}
 	}
 
+	if cmd == nil || cmd.Process == nil || waitDone == nil {
+		closePipes()
+		return nil
+	}
+
+	pid := cmd.Process.Pid
+	done := t.startWait()
+	select {
+	case <-done:
+	case <-time.After(gracefulExitTimeout):
+		// Say so, since nothing else reports that work was stopped.
+		logger().Warn(fmt.Sprintf(
+			"claudeagent: Claude Code (pid %d) was still running %s after its input was closed, so the SDK stopped it. Any unfinished work was lost, such as a reply in progress, a sub-agent or a background shell command. To let background sub-agents finish, read RunQuery to the end, or set WaitForBackgroundAgents and call ClaudeSDKClient.ReceiveResponse before closing.",
+			pid, gracefulExitTimeout))
+		closePipes()
+		killProcessGroup(pid)
+		select {
+		case <-done:
+		case <-time.After(gracefulExitTimeout):
+			forceKillProcessGroup(pid)
+			select {
+			case <-done:
+			case <-time.After(gracefulExitTimeout):
+			}
+		}
+	}
+	closePipes()
+	// Terminate anything left in the process group (e.g. background
+	// processes spawned by the CLI).
+	killProcessGroup(pid)
 	return nil
 }
 
@@ -713,8 +1293,10 @@ func (t *SubprocessTransport) IsReady() bool {
 	return t.ready
 }
 
-// EndInput closes the stdin stream.
+// EndInput closes the stdin stream, after any write under way.
 func (t *SubprocessTransport) EndInput() error {
+	t.writeMu.Lock()
+	defer t.writeMu.Unlock()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -724,69 +1306,6 @@ func (t *SubprocessTransport) EndInput() error {
 		return err
 	}
 	return nil
-}
-
-// checkClaudeVersion checks if Claude Code version meets minimum requirements.
-func (t *SubprocessTransport) checkClaudeVersion(ctx context.Context) {
-	cliPath, err := t.findCLI()
-	if err != nil {
-		return
-	}
-
-	timeoutCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-
-	// Do NOT use exec.CommandContext here — its SIGKILL only targets the
-	// main process.  If the Node.js CLI spawns children that inherit the
-	// stdout pipe, cmd.Output()/cmd.Wait() will block until those children
-	// exit.  Instead we manage the process group ourselves so we can kill
-	// the entire tree on timeout.
-	cmd := exec.Command(cliPath, "-v")
-	setProcGroup(cmd) // Setsid: new session + process group
-
-	var stdout bytes.Buffer
-	cmd.Stdout = &stdout
-
-	if err := cmd.Start(); err != nil {
-		return
-	}
-
-	// Wait for the process in a goroutine so we can enforce the timeout.
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-
-	select {
-	case err := <-done:
-		if err != nil {
-			return
-		}
-	case <-timeoutCtx.Done():
-		// Timeout: kill the entire process group and wait for cleanup.
-		killProcessGroup(cmd.Process.Pid)
-		waitDone := make(chan struct{})
-		go func() { <-done; close(waitDone) }()
-		select {
-		case <-waitDone:
-		case <-time.After(2 * time.Second):
-			forceKillProcessGroup(cmd.Process.Pid)
-			<-done
-		}
-		return
-	}
-
-	versionStr := strings.TrimSpace(stdout.String())
-	re := regexp.MustCompile(`([0-9]+\.[0-9]+\.[0-9]+)`)
-	match := re.FindStringSubmatch(versionStr)
-	if len(match) < 2 {
-		return
-	}
-
-	version := match[1]
-	if compareVersions(version, minimumClaudeCodeVersion) < 0 {
-		fmt.Fprintf(os.Stderr, "Warning: Claude Code version %s is unsupported in the Agent SDK. "+
-			"Minimum required version is %s. Some features may not work correctly.\n",
-			version, minimumClaudeCodeVersion)
-	}
 }
 
 // compareVersions compares two semantic versions.

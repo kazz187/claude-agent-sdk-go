@@ -2,7 +2,7 @@
 
 A Go SDK for interacting with Claude Code, providing programmatic access to Claude's agentic capabilities.
 
-This SDK is a Go port of the official [claude-agent-sdk-python](https://github.com/anthropics/claude-agent-sdk-python).
+This SDK is a Go port of the official [claude-agent-sdk-python](https://github.com/anthropics/claude-agent-sdk-python), currently in sync with **v0.2.205**. Python-only concerns (anyio/trio, the `mcp` library bridge, OpenTelemetry propagation, the bundled CLI) are not ported.
 
 ## Features
 
@@ -13,10 +13,13 @@ This SDK is a Go port of the official [claude-agent-sdk-python](https://github.c
 - **Dynamic control**: Interrupt, change models, and modify permissions during conversations
 - **MCP server integration**: Connect to Model Context Protocol servers
 - **Sandbox support**: Configure bash command isolation
+- **Session management**: List, read, rename, tag, delete and fork local sessions and subagent transcripts
+- **SessionStore**: Mirror transcripts to external storage and resume from it
+- **Git worktrees** (Go extension): start a session in a new worktree (`Worktree` option); session helpers also search the repository's other worktrees
 
 ## Requirements
 
-- Go 1.21 or later
+- Go 1.26 or later
 - [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code) installed
 
 Install Claude Code CLI:
@@ -157,12 +160,69 @@ client := claude.NewClaudeSDKClient(&claude.ClaudeAgentOptions{
 })
 ```
 
+With `AskWhenAutoModeCannotCheck: true`, tool calls that auto mode could not check are sent to `CanUseTool` with `ctx.AutoModeUnchecked` set. Turn it on only if a person answers the callback.
+
+### Background Sub-agents
+
+By default `ReceiveResponse` stops at the first `ResultMessage`, and `Close` stops sub-agents still running in the background. Set `WaitForBackgroundAgents: true` to keep receiving, including the turns Claude runs when they finish, until Claude is idle.
+
+### Sandbox
+
+```go
+no := false
+opts := &claude.ClaudeAgentOptions{
+    Settings: "settings.json",
+    Sandbox: &claude.SandboxSettings{
+        Enabled:                  true,
+        AllowUnsandboxedCommands: &no, // nil keeps Claude Code's default (true)
+        Filesystem:               &claude.SandboxFilesystemConfig{DenyRead: []string{"~/.ssh"}},
+    },
+}
+```
+
+`Sandbox` is merged over the `sandbox` block of `Settings`; see the `ClaudeAgentOptions.Sandbox` doc comment for the rules.
+
+### Errors
+
+When the CLI ends a failed run (e.g. `error_max_turns`, an API error) it emits a `ResultMessage` with `IsError: true` and exits non-zero. The SDK delivers the `ResultMessage` first and then a `*ResultError` carrying the result payload, so you can branch without string matching:
+
+```go
+var re *claude.ResultError
+if errors.As(err, &re) {
+    fmt.Println(re.Subtype, re.TerminalReason, re.APIErrorStatus, re.Errors)
+}
+```
+
+`errors.As(err, &processErr)` with a `*claude.ProcessError` target also matches a `*ResultError`.
+
+### Session Store
+
+```go
+store := claude.NewInMemorySessionStore() // or your own SessionStore implementation
+opts := &claude.ClaudeAgentOptions{SessionStore: store}
+
+res, _ := claude.RunQuerySync(ctx, "Remember the word 'kumquat'", opts)
+
+// Later, possibly on another machine: resume from the store.
+opts.Resume = res.Result.SessionID
+res, _ = claude.RunQuerySync(ctx, "What word did I ask you to remember?", opts)
+
+sessions, _ := claude.ListSessionsFromStore(ctx, store, "", 0, 0)
+```
+
+A `SessionStore` needs only `Append` and `Load`; implement `SessionStoreLister`, `SessionStoreSummaryLister` (with `FoldSessionSummary`), `SessionStoreDeleter` and `SessionStoreSubkeyLister` for listing, fast summaries, deletion and subagent resume. `ImportSessionToStore` replays a local session into a store. Adapter authors can check their implementation with `sessionstoretest.Run(t, makeStore, nil)`.
+
 ## API Reference
 
 ### Functions
 
 - `RunQuery(ctx, prompt, options)` - Execute a one-shot query
 - `RunQuerySync(ctx, prompt, options)` - Execute a synchronous query (blocking)
+- `ListSessions`, `GetSessionInfo`, `GetSessionMessages` - Read local session transcripts
+- `ListSubagents`, `GetSubagentMessages` - Read subagent transcripts
+- `RenameSession`, `TagSession`, `DeleteSession`, `ForkSession` - Mutate local sessions
+- `ListSessionsFromStore`, `GetSessionInfoFromStore`, `GetSessionMessagesFromStore`, `ListSubagentsFromStore`, `GetSubagentMessagesFromStore` - Read from a `SessionStore`
+- `RenameSessionViaStore`, `TagSessionViaStore`, `DeleteSessionViaStore`, `ForkSessionViaStore`, `ImportSessionToStore` - Mutate a `SessionStore`
 
 ### Types
 
@@ -173,17 +233,22 @@ client := claude.NewClaudeSDKClient(&claude.ClaudeAgentOptions{
 - `UserMessage` - User messages
 - `SystemMessage` - System messages
 - `ResultMessage` - Query result with cost and usage info
-- `TextBlock`, `ToolUseBlock`, `ToolResultBlock`, `ThinkingBlock` - Content blocks
+- `StreamEvent`, `RateLimitEvent`, `ConversationResetMessage` - Other messages
+- `TaskStartedMessage`, `TaskProgressMessage`, `TaskNotificationMessage`, `TaskUpdatedMessage`, `HookEventMessage`, `MirrorErrorMessage` - Typed system messages (use `AsSystemMessage` to handle them uniformly)
+- `TextBlock`, `ToolUseBlock`, `ToolResultBlock`, `ThinkingBlock`, `ServerToolUseBlock`, `ServerToolResultBlock`, `ImageBlock` - Content blocks
+- `ResultError`, `ProcessError`, `CLIConnectionError`, `CLINotFoundError`, `JSONDecodeError`, `MessageParseError` - Errors
 
 ### ClaudeSDKClient Methods
 
 - `Connect(ctx)` - Connect in streaming mode
 - `SendQuery(ctx, prompt)` - Send a query
+- `SendMessage(ctx, message)` - Send a raw user message (e.g. with a `uuid` to match against `ResultMessage.UserMessageUUIDs`)
 - `ReceiveMessages(ctx)` - Receive messages as channels
-- `ReceiveResponse(ctx)` - Receive all messages until ResultMessage
+- `ReceiveResponse(ctx)` - Receive all messages until ResultMessage (with `WaitForBackgroundAgents`, until Claude is idle)
 - `Interrupt()` - Send interrupt signal
-- `SetPermissionMode(mode)` - Change permission mode
+- `SetPermissionMode(mode)` - Change permission mode (`SetPermissionModeWithResult` also returns the mode now in effect)
 - `SetModel(model)` - Change AI model
+- `StopTask(ctx, taskID)`, `RewindFiles(ctx, id)`, `GetMcpStatus(ctx)`, `GetContextUsage(ctx)`, `ReconnectMcpServer(ctx, name)`, `ToggleMcpServer(ctx, name, enabled)` - Control requests
 - `GetServerInfo()` - Get server initialization info
 - `Close()` - Disconnect
 

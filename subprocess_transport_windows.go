@@ -2,14 +2,23 @@
 
 package claudeagent
 
-import "os/exec"
+import (
+	"os"
+	"os/exec"
+)
 
 // setProcGroup is a no-op on Windows.
-// On Windows, exec.CommandContext handles child process cleanup.
 func setProcGroup(cmd *exec.Cmd) {}
 
-// killProcessGroup is a no-op on Windows.
-func killProcessGroup(pid int) {}
+// killProcessGroup terminates the process on Windows (there are no POSIX
+// process groups to signal).
+func killProcessGroup(pid int) {
+	if p, err := os.FindProcess(pid); err == nil {
+		_ = p.Kill()
+	}
+}
 
-// forceKillProcessGroup is a no-op on Windows.
-func forceKillProcessGroup(pid int) {}
+// forceKillProcessGroup terminates the process on Windows.
+func forceKillProcessGroup(pid int) {
+	killProcessGroup(pid)
+}
