@@ -4,10 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
-	"strconv"
 	"sync"
-	"time"
 )
 
 // ClaudeSDKClient provides a client for bidirectional, interactive conversations with Claude Code.
@@ -17,9 +16,17 @@ type ClaudeSDKClient struct {
 	transport       Transport
 	query           *Query
 
+	// verbatimPrompts is captured at connect so every prompt in a session is
+	// stamped consistently.
+	verbatimPrompts bool
+	// materialized is the temp config dir of a SessionStore-backed resume.
+	materialized *materializedResume
+
 	// Parsed message channels (created once per connection)
 	parsedMsgChan chan Message
 	parsedErrChan chan error
+	// frames feeds ReceiveResponse; nil unless WaitForBackgroundAgents.
+	frames *frameStream
 
 	mu     sync.Mutex
 	closed bool
@@ -40,17 +47,13 @@ func NewClaudeSDKClient(options *ClaudeAgentOptions) *ClaudeSDKClient {
 	}
 }
 
-// NewClaudeSDKClientWithTransport creates a new ClaudeSDKClient with a custom transport.
+// NewClaudeSDKClientWithTransport creates a new ClaudeSDKClient with a custom
+// transport. The CLI-flag options are not applied to a custom transport, and
+// a SessionStore-backed resume is not materialized for it.
 func NewClaudeSDKClientWithTransport(options *ClaudeAgentOptions, transport Transport) *ClaudeSDKClient {
 	client := NewClaudeSDKClient(options)
 	client.customTransport = transport
 	return client
-}
-
-// convertHooksToInternalFormat converts HookMatcher format to internal Query format.
-func (c *ClaudeSDKClient) convertHooksToInternalFormat(hooks map[HookEvent][]*HookMatcher) map[HookEvent][]*HookMatcher {
-	// Hooks are already in the correct format
-	return hooks
 }
 
 // Connect connects to Claude with an optional initial prompt.
@@ -68,22 +71,27 @@ func (c *ClaudeSDKClient) ConnectWithPrompt(ctx context.Context, prompt string) 
 	if c.transport != nil {
 		return ErrAlreadyConnected
 	}
+	c.closed = false
 
-	// Validate and configure permission settings
-	opts := c.options
-	if opts.CanUseTool != nil {
-		// canUseTool callback requires streaming mode
-		if prompt != "" {
-			return fmt.Errorf("CanUseTool callback requires streaming mode; pass empty prompt")
+	// Validate options, materialize a SessionStore-backed resume, and route
+	// permission prompts over the control protocol when CanUseTool is set.
+	opts, materialized, err := prepareSession(ctx, c.options, c.customTransport != nil)
+	if err != nil {
+		return err
+	}
+	c.materialized = materialized
+
+	fail := func(err error) error {
+		if c.query != nil {
+			c.query.Close()
+			c.query = nil
+		} else if c.transport != nil && c.customTransport == nil {
+			c.transport.Close()
 		}
-
-		// canUseTool and permission_prompt_tool_name are mutually exclusive
-		if opts.PermissionPromptToolName != "" {
-			return fmt.Errorf("CanUseTool callback cannot be used with PermissionPromptToolName")
-		}
-
-		// Automatically set permission_prompt_tool_name to "stdio" for control protocol
-		opts.PermissionPromptToolName = "stdio"
+		c.transport = nil
+		c.materialized.cleanup()
+		c.materialized = nil
+		return err
 	}
 
 	// Use provided custom transport or create subprocess transport
@@ -91,100 +99,85 @@ func (c *ClaudeSDKClient) ConnectWithPrompt(ctx context.Context, prompt string) 
 		c.transport = c.customTransport
 	} else {
 		// Always streaming mode
-		c.transport = NewSubprocessTransport(prompt, opts)
+		c.transport = NewSubprocessTransport("", opts)
 	}
 
 	if err := c.transport.Connect(ctx); err != nil {
 		c.transport = nil
+		c.materialized.cleanup()
+		c.materialized = nil
 		return err
 	}
 
-	// Extract SDK MCP servers from options
-	sdkMcpServers := make(map[string]*SdkMcpServer)
-	if opts.McpServers != nil {
-		for name, config := range opts.McpServers {
-			if config.Type == McpServerTypeSDK {
-				// SDK MCP servers need to have an associated SdkMcpServer instance
-				// stored externally. For now, we skip ones without instances.
-				// Users should use the SdkMcpServers field on ClaudeAgentOptions
-				// or provide them through the McpServerConfig mechanism.
-				_ = name
-			}
-		}
-	}
+	// Initialize timeout honors CLAUDE_CODE_STREAM_CLOSE_TIMEOUT (at least 60s).
+	initTimeout := initTimeoutFromEnv("CLAUDE_CODE_STREAM_CLOSE_TIMEOUT", true)
 
-	// Calculate initialize timeout from env var if set
-	initTimeout := 60 * time.Second
-	if timeoutStr := os.Getenv("CLAUDE_CODE_STREAM_CLOSE_TIMEOUT"); timeoutStr != "" {
-		if ms, err := strconv.ParseInt(timeoutStr, 10, 64); err == nil {
-			t := time.Duration(ms) * time.Millisecond
-			if t > initTimeout {
-				initTimeout = t
-			}
-		}
-	}
-
-	// Create Query to handle control protocol
-	isStreaming := true // ClaudeSDKClient always uses streaming mode
-	c.query = NewQuery(c.transport, isStreaming, QueryOptions{
-		CanUseTool:        opts.CanUseTool,
-		Hooks:             c.convertHooksToInternalFormat(opts.Hooks),
-		SdkMcpServers:     sdkMcpServers,
-		Agents:            opts.Agents,
-		InitializeTimeout: initTimeout,
-	})
+	// Create Query to handle control protocol (ClaudeSDKClient always uses
+	// streaming mode).
+	c.verbatimPrompts = opts.VerbatimPrompts
+	c.query = NewQuery(c.transport, true, buildQueryOptions(opts, initTimeout))
+	c.query.readUntilIdle = opts.WaitForBackgroundAgents
+	attachMirror(c.query, opts, c.options.Env, c.materialized)
 
 	// Start reading messages and initialize
 	if err := c.query.Start(ctx); err != nil {
-		c.transport.Close()
-		c.transport = nil
-		return err
+		return fail(err)
 	}
 
 	if _, err := c.query.Initialize(); err != nil {
-		c.query.Close()
-		c.query = nil
-		c.transport = nil
-		return err
+		return fail(err)
 	}
 
 	// Start the message parsing goroutine
-	c.parsedMsgChan = make(chan Message, 100)
 	c.parsedErrChan = make(chan error, 1)
-	go c.parseMessages(ctx)
+	if opts.WaitForBackgroundAgents {
+		c.parsedMsgChan = make(chan Message)
+		c.frames = &frameStream{frames: make(chan *clientFrame)}
+		go c.pumpFrames(ctx, c.query, c.frames, c.parsedMsgChan, c.parsedErrChan)
+	} else {
+		c.parsedMsgChan = make(chan Message, 100)
+		c.frames = nil
+		go c.parseMessages(ctx, c.query, c.parsedMsgChan, c.parsedErrChan)
+	}
+
+	// If we have an initial prompt, send it.
+	if prompt != "" {
+		if err := c.writeUserMessage(ctx, c.transport, c.query, prompt, "default"); err != nil {
+			return fail(err)
+		}
+	}
 
 	return nil
 }
 
 // parseMessages is a single goroutine that parses raw messages into typed messages.
-func (c *ClaudeSDKClient) parseMessages(ctx context.Context) {
-	defer close(c.parsedMsgChan)
-	defer close(c.parsedErrChan)
+func (c *ClaudeSDKClient) parseMessages(ctx context.Context, query *Query, msgChan chan Message, errChan chan error) {
+	defer close(msgChan)
+	defer close(errChan)
 
-	rawMsgChan := c.query.ReceiveMessages()
-	queryErrChan := c.query.Errors()
+	rawMsgChan := query.ReceiveMessages()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case err, ok := <-queryErrChan:
-			if ok && err != nil {
-				select {
-				case c.parsedErrChan <- err:
-				default:
-				}
-				return
-			}
+		case <-query.ctx.Done():
+			return // closed: what was not read yet is dropped
 		case rawMsg, ok := <-rawMsgChan:
 			if !ok {
+				// Query reports a fatal error just before closing the
+				// message channel. Reading it only now keeps it behind every
+				// message, however slow the consumer is.
+				if err := pendingError(query.Errors()); err != nil {
+					deliverFatal(ctx, msgChan, errChan, err)
+				}
 				return
 			}
 
 			msg, err := ParseMessage(rawMsg)
 			if err != nil {
 				select {
-				case c.parsedErrChan <- err:
+				case errChan <- err:
 				default:
 				}
 				continue
@@ -196,15 +189,50 @@ func (c *ClaudeSDKClient) parseMessages(ctx context.Context) {
 			}
 
 			select {
-			case c.parsedMsgChan <- msg:
+			case msgChan <- msg:
 			case <-ctx.Done():
+				return
+			case <-query.ctx.Done():
 				return
 			}
 		}
 	}
 }
 
-// ReceiveMessages returns channels for receiving parsed messages and errors from Claude.
+// pendingError returns an error already queued on ch, without blocking.
+func pendingError(ch <-chan error) error {
+	if ch == nil {
+		return nil
+	}
+	select {
+	case err := <-ch:
+		return err
+	default:
+		return nil
+	}
+}
+
+// deliverFatal delivers a fatal error once the consumer has received every
+// message before it. A stale non-fatal error (e.g. a MessageParseError) still
+// sitting in errChan's buffer is replaced rather than letting the fatal one
+// be dropped.
+func deliverFatal[T any](ctx context.Context, msgChan chan T, errChan chan error, err error) {
+	waitForDrain(ctx, ctx, msgChan)
+	for range 2 {
+		select {
+		case errChan <- err:
+			return
+		default:
+		}
+		select {
+		case <-errChan:
+		default:
+		}
+	}
+}
+
+// ReceiveMessages returns channels for receiving parsed messages and errors
+// from Claude. An error is delivered only after every message before it.
 func (c *ClaudeSDKClient) ReceiveMessages(ctx context.Context) (<-chan Message, <-chan error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -221,6 +249,32 @@ func (c *ClaudeSDKClient) ReceiveMessages(ctx context.Context) (<-chan Message, 
 	return c.parsedMsgChan, c.parsedErrChan
 }
 
+// writeUserMessage writes a plain-text user message to the transport.
+func (c *ClaudeSDKClient) writeUserMessage(ctx context.Context, transport Transport, query *Query, prompt, sessionID string) error {
+	message := userInputMessage{
+		Type: MessageTypeUser,
+		Message: userInputContent{
+			Role:    MessageRoleUser,
+			Content: prompt,
+		},
+		SessionID:      sessionID,
+		ClientComposed: c.verbatimPrompts,
+	}
+	if query.readUntilIdle {
+		message.UUID = newUUID()
+	}
+
+	data, err := json.Marshal(message)
+	if err != nil {
+		return fmt.Errorf("failed to marshal message: %w", err)
+	}
+	if message.UUID != "" {
+		query.prompts.track(message.UUID)
+	}
+
+	return transport.Write(ctx, string(data)+"\n")
+}
+
 // SendQuery sends a new message/query in streaming mode.
 func (c *ClaudeSDKClient) SendQuery(ctx context.Context, prompt string) error {
 	return c.SendQueryWithSessionID(ctx, prompt, "default")
@@ -229,31 +283,55 @@ func (c *ClaudeSDKClient) SendQuery(ctx context.Context, prompt string) error {
 // SendQueryWithSessionID sends a new message/query with a specific session ID.
 func (c *ClaudeSDKClient) SendQueryWithSessionID(ctx context.Context, prompt string, sessionID string) error {
 	c.mu.Lock()
-	transport := c.transport
+	transport, query := c.transport, c.query
 	c.mu.Unlock()
 
-	if transport == nil {
+	if transport == nil || query == nil {
 		return ErrNotConnected
 	}
 
-	message := userInputMessage{
-		Type: MessageTypeUser,
-		Message: userInputContent{
-			Role:    MessageRoleUser,
-			Content: prompt,
-		},
-		SessionID: sessionID,
+	return c.writeUserMessage(ctx, transport, query, prompt, sessionID)
+}
+
+// SendMessage sends a raw user message object in streaming mode, e.g.
+//
+//	{"type": "user", "message": {"role": "user", "content": "..."}, "uuid": "<uuid>"}
+//
+// Use it to attach a "uuid" to a prompt, then match it against
+// ResultMessage.UserMessageUUID / UserMessageUUIDs to find the turn that took
+// in that prompt; use a new uuid for every message. "type" defaults to
+// "user", "session_id" to "default" and "parent_tool_use_id" to null. With
+// VerbatimPrompts, client_composed is set to true.
+func (c *ClaudeSDKClient) SendMessage(ctx context.Context, message map[string]any) error {
+	c.mu.Lock()
+	transport, query := c.transport, c.query
+	verbatim := c.verbatimPrompts
+	c.mu.Unlock()
+
+	if transport == nil || query == nil {
+		return ErrNotConnected
 	}
 
-	data, err := json.Marshal(message)
+	msg := make(map[string]any, len(message)+3)
+	maps.Copy(msg, message)
+	if _, ok := msg["type"]; !ok {
+		msg["type"] = string(MessageTypeUser)
+	}
+	if _, ok := msg["session_id"]; !ok {
+		msg["session_id"] = "default"
+	}
+	if _, ok := msg["parent_tool_use_id"]; !ok {
+		msg["parent_tool_use_id"] = nil
+	}
+	data, err := query.encodePrompt(msg, verbatim)
 	if err != nil {
 		return fmt.Errorf("failed to marshal message: %w", err)
 	}
-
 	return transport.Write(ctx, string(data)+"\n")
 }
 
-// SendQueryStream sends messages from a channel in streaming mode.
+// SendQueryStream sends messages from a channel in streaming mode, then
+// closes stdin once the channel is closed and the run has ended.
 func (c *ClaudeSDKClient) SendQueryStream(ctx context.Context, messages <-chan map[string]any) error {
 	c.mu.Lock()
 	query := c.query
@@ -290,6 +368,26 @@ func (c *ClaudeSDKClient) SetPermissionMode(mode PermissionMode) error {
 	}
 
 	return query.SetPermissionMode(string(mode))
+}
+
+// SetPermissionModeWithResult is SetPermissionMode that also returns the mode
+// now in effect, or "" if Claude Code did not report a known PermissionMode, in
+// which case the mode in effect is unknown.
+//
+// From Claude Code 2.1.319 on, the mode can differ from the one requested: if
+// "auto" is requested while a model change is still being applied, and another
+// mode is set before it finishes, the "auto" request succeeds with that other
+// mode. So keep the returned mode, not the argument.
+func (c *ClaudeSDKClient) SetPermissionModeWithResult(mode PermissionMode) (PermissionMode, error) {
+	c.mu.Lock()
+	query := c.query
+	c.mu.Unlock()
+
+	if query == nil {
+		return "", ErrNotConnected
+	}
+
+	return query.SetPermissionModeWithResult(string(mode))
 }
 
 // SetModel changes the AI model during conversation (streaming mode only).
@@ -372,7 +470,10 @@ func (c *ClaudeSDKClient) ToggleMcpServer(ctx context.Context, serverName string
 	return query.ToggleMcpServer(serverName, enabled)
 }
 
-// StopTask stops a running task by task ID.
+// StopTask stops a running task by task ID. Afterwards the CLI reports the
+// task's end as a TaskUpdatedMessage whose status is terminal ("killed"); a
+// TaskNotificationMessage with status "stopped" may follow but is sometimes
+// suppressed, so clear the task on a terminal status from either message.
 func (c *ClaudeSDKClient) StopTask(ctx context.Context, taskID string) error {
 	c.mu.Lock()
 	query := c.query
@@ -398,7 +499,17 @@ func (c *ClaudeSDKClient) GetServerInfo() json.RawMessage {
 	return query.GetInitializationResult()
 }
 
-// Close disconnects from Claude and releases resources.
+// Close disconnects from Claude and releases resources. The client can be
+// connected again afterwards.
+//
+// With the built-in transport, Claude Code is given 5 seconds to exit once its
+// input is closed. If it is still running after that (still writing a reply,
+// or waiting on background work), it is stopped, that work is lost, and a
+// warning is logged. To let background sub-agents finish first, see
+// ClaudeAgentOptions.WaitForBackgroundAgents.
+//
+// Readers of messages end without an error; messages not read yet are
+// dropped.
 func (c *ClaudeSDKClient) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -418,6 +529,11 @@ func (c *ClaudeSDKClient) Close() error {
 	}
 	c.transport = nil
 
+	// The temp config dir of a store-backed resume holds a credentials copy;
+	// remove it once the subprocess is gone.
+	c.materialized.cleanup()
+	c.materialized = nil
+
 	return nil
 }
 
@@ -427,29 +543,54 @@ func (c *ClaudeSDKClient) Disconnect() error {
 }
 
 // ReceiveResponse is a convenience method that receives messages until a ResultMessage is received.
+//
+// It stops at the first ResultMessage, which in streaming-input mode can
+// belong to a turn the session injected on its own (see MessageOrigin); use
+// ReceiveMessages to keep reading.
+//
+// With ClaudeAgentOptions.WaitForBackgroundAgents set, it goes on past a
+// ResultMessage while Claude Code reports it is still busy (for example, a
+// background sub-agent is running), until Claude reports that it is idle. The
+// list can then hold several ResultMessages, end on another message, or, after
+// Interrupt between turns, hold none.
 func (c *ClaudeSDKClient) ReceiveResponse(ctx context.Context) ([]Message, error) {
 	c.mu.Lock()
 	msgChan := c.parsedMsgChan
 	errChan := c.parsedErrChan
+	query, frames := c.query, c.frames
 	c.mu.Unlock()
 
 	if msgChan == nil {
 		return nil, ErrNotConnected
 	}
+	if frames != nil && query != nil {
+		return c.receiveUntilIdle(ctx, query, frames, errChan)
+	}
 
 	var messages []Message
 
 	for {
+		// Messages first: an error is queued only after every message before
+		// it, and select would pick at random.
+		errs := errChan
+		if len(msgChan) > 0 {
+			errs = nil
+		}
 		select {
 		case <-ctx.Done():
 			return messages, ctx.Err()
-		case err := <-errChan:
+		case err, ok := <-errs:
+			if !ok {
+				errChan = nil
+				continue
+			}
 			if err != nil {
 				return messages, err
 			}
 		case msg, ok := <-msgChan:
 			if !ok {
-				return messages, nil
+				// Both channels may have been ready; don't lose the error.
+				return messages, pendingError(errChan)
 			}
 			messages = append(messages, msg)
 

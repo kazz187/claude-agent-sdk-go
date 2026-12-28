@@ -95,8 +95,8 @@ func TestParseMessage_UserMessage_ToolUseResult(t *testing.T) {
 		t.Fatal("expected ToolUseResult to be set")
 	}
 
-	if userMsg.ToolUseResult["output"] != "some output" {
-		t.Errorf("expected ToolUseResult output 'some output', got '%v'", userMsg.ToolUseResult["output"])
+	if userMsg.ToolUseResult.(map[string]any)["output"] != "some output" {
+		t.Errorf("expected ToolUseResult output 'some output', got '%v'", userMsg.ToolUseResult.(map[string]any)["output"])
 	}
 }
 
@@ -470,8 +470,8 @@ func TestBuildCommand_ToolsStringSlice(t *testing.T) {
 	}
 
 	cmdStr := strings.Join(cmd, " ")
-	if !strings.Contains(cmdStr, "--tools Read,Write") {
-		t.Errorf("expected --tools Read,Write in command, got: %s", cmdStr)
+	if !strings.Contains(cmdStr, "--tools=Read,Write") {
+		t.Errorf("expected --tools=Read,Write in command, got: %s", cmdStr)
 	}
 }
 
@@ -492,16 +492,16 @@ func TestBuildCommand_ToolsEmptySlice(t *testing.T) {
 	}
 
 	cmdStr := strings.Join(cmd, " ")
-	// Should have --tools with empty value
+	// Should have --tools with an empty value bound by "="
 	found := false
-	for i, arg := range cmd {
-		if arg == "--tools" && i+1 < len(cmd) && cmd[i+1] == "" {
+	for _, arg := range cmd {
+		if arg == "--tools=" {
 			found = true
 			break
 		}
 	}
 	if !found {
-		t.Errorf("expected --tools '' in command, got: %s", cmdStr)
+		t.Errorf("expected --tools= in command, got: %s", cmdStr)
 	}
 }
 
@@ -522,8 +522,8 @@ func TestBuildCommand_ToolsPreset(t *testing.T) {
 	}
 
 	cmdStr := strings.Join(cmd, " ")
-	if !strings.Contains(cmdStr, "--tools default") {
-		t.Errorf("expected --tools default in command, got: %s", cmdStr)
+	if !strings.Contains(cmdStr, "--tools=default") {
+		t.Errorf("expected --tools=default in command, got: %s", cmdStr)
 	}
 }
 
@@ -544,7 +544,7 @@ func TestBuildCommand_Betas(t *testing.T) {
 	}
 
 	cmdStr := strings.Join(cmd, " ")
-	if !strings.Contains(cmdStr, "--betas context-1m-2025-08-07") {
+	if !strings.Contains(cmdStr, "--betas=context-1m-2025-08-07") {
 		t.Errorf("expected --betas flag in command, got: %s", cmdStr)
 	}
 }
@@ -579,7 +579,7 @@ func TestBuildCommand_Effort(t *testing.T) {
 			}
 
 			cmdStr := strings.Join(cmd, " ")
-			want := "--effort " + tc.effort
+			want := "--effort=" + tc.effort
 			if !strings.Contains(cmdStr, want) {
 				t.Errorf("expected %q in command, got: %s", want, cmdStr)
 			}
@@ -605,8 +605,8 @@ func TestBuildCommand_WorktreeWithName(t *testing.T) {
 	}
 
 	cmdStr := strings.Join(cmd, " ")
-	if !strings.Contains(cmdStr, "--worktree my-feature") {
-		t.Errorf("expected --worktree my-feature in command, got: %s", cmdStr)
+	if !strings.Contains(cmdStr, "--worktree=my-feature") {
+		t.Errorf("expected --worktree=my-feature in command, got: %s", cmdStr)
 	}
 }
 
@@ -685,9 +685,8 @@ func TestBuildCommand_MaxBudgetFormat(t *testing.T) {
 	}
 
 	// Find the --max-budget-usd value
-	for i, arg := range cmd {
-		if arg == "--max-budget-usd" && i+1 < len(cmd) {
-			val := cmd[i+1]
+	for _, arg := range cmd {
+		if val, ok := strings.CutPrefix(arg, "--max-budget-usd="); ok {
 			if val != "1.5" {
 				t.Errorf("expected max-budget-usd '1.5', got '%s'", val)
 			}
@@ -714,9 +713,8 @@ func TestBuildCommand_MaxBudgetFormatInteger(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	for i, arg := range cmd {
-		if arg == "--max-budget-usd" && i+1 < len(cmd) {
-			val := cmd[i+1]
+	for _, arg := range cmd {
+		if val, ok := strings.CutPrefix(arg, "--max-budget-usd="); ok {
 			if val != "10" {
 				t.Errorf("expected max-budget-usd '10' (no trailing zeros), got '%s'", val)
 			}

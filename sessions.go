@@ -7,15 +7,21 @@ package claudeagent
 // Ported from claude-agent-sdk-python/_internal/sessions.py.
 
 import (
+	"bufio"
+	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 const (
@@ -25,12 +31,12 @@ const (
 )
 
 var (
-	uuidRE         = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-	sanitizeRE     = regexp.MustCompile(`[^a-zA-Z0-9]`)
-	commandNameRE  = regexp.MustCompile(`<command-name>(.*?)</command-name>`)
-	skipPromptRE   = regexp.MustCompile(`^(?:<local-command-stdout>|<session-start-hook>|<tick>|<goal>|\[Request interrupted by user[^\]]*\])`)
-	skipIDEOpenRE  = regexp.MustCompile(`(?s)^\s*<ide_opened_file>.*</ide_opened_file>\s*$`)
-	skipIDESelRE   = regexp.MustCompile(`(?s)^\s*<ide_selection>.*</ide_selection>\s*$`)
+	uuidRE        = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	sanitizeRE    = regexp.MustCompile(`[^a-zA-Z0-9]`)
+	commandNameRE = regexp.MustCompile(`<command-name>(.*?)</command-name>`)
+	skipPromptRE  = regexp.MustCompile(`^(?:<local-command-stdout>|<session-start-hook>|<tick>|<goal>|\[Request interrupted by user[^\]]*\])`)
+	skipIDEOpenRE = regexp.MustCompile(`(?s)^\s*<ide_opened_file>.*</ide_opened_file>\s*$`)
+	skipIDESelRE  = regexp.MustCompile(`(?s)^\s*<ide_selection>.*</ide_selection>\s*$`)
 )
 
 // ---------------------------------------------------------------------------
@@ -86,29 +92,133 @@ func sanitizePath(name string) string {
 
 func getClaudeConfigHomeDir() string {
 	if d := os.Getenv("CLAUDE_CONFIG_DIR"); d != "" {
-		return d
+		return norm.NFC.String(d)
 	}
 	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".claude")
+	return norm.NFC.String(filepath.Join(home, ".claude"))
 }
 
 func getProjectsDir() string {
 	return filepath.Join(getClaudeConfigHomeDir(), "projects")
 }
 
+// getProjectsDirFor returns the projects directory, consulting
+// CLAUDE_CONFIG_DIR in env before the process environment so callers that
+// pass it to the subprocess via ClaudeAgentOptions.Env resolve the same
+// directory the subprocess writes to.
+func getProjectsDirFor(env map[string]string) string {
+	if d := env["CLAUDE_CONFIG_DIR"]; d != "" {
+		return filepath.Join(norm.NFC.String(d), "projects")
+	}
+	return getProjectsDir()
+}
+
 func getProjectDir(projectPath string) string {
 	return filepath.Join(getProjectsDir(), sanitizePath(projectPath))
 }
 
+// canonicalizePath resolves a directory path to its absolute canonical form
+// (realpath + NFC normalization, matching how the CLI names project dirs).
 func canonicalizePath(d string) string {
-	if resolved, err := filepath.EvalSymlinks(d); err == nil {
-		return resolved
+	abs, err := filepath.Abs(d)
+	if err != nil {
+		abs = d
 	}
-	return d
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return norm.NFC.String(resolved)
+	}
+	return norm.NFC.String(abs)
 }
 
-// findProjectDir returns the project directory for a given path, tolerating
-// hash mismatches for long paths via prefix-based scanning.
+// normCase folds a path the way the OS compares paths.
+func normCase(path string) string {
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(path)
+	}
+	return path
+}
+
+// readSessionProjectPath returns the project path a session file was stored
+// under, or "" if it records none.
+//
+// That is the last "relocated" stamp (the CLI's /cd keeps the original cwd on
+// earlier entries), else the first entry's cwd. Lines are parsed and only
+// top-level fields count, because tool inputs and results are nested objects
+// that can carry the same keys earlier in the line.
+func readSessionProjectPath(path string) string {
+	type entry struct {
+		Type         any `json:"type"`
+		Cwd          any `json:"cwd"`
+		RelocatedCwd any `json:"relocatedCwd"`
+	}
+	lite := readSessionLite(path)
+	if lite == nil {
+		return ""
+	}
+	tail := strings.Split(lite.tail, "\n")
+	for _, line := range slices.Backward(tail) {
+		if !strings.Contains(line, `"relocatedCwd"`) {
+			continue
+		}
+		var e entry
+		if json.Unmarshal([]byte(line), &e) == nil && e.Type == "relocated" {
+			if cwd, ok := e.RelocatedCwd.(string); ok {
+				return cwd
+			}
+		}
+	}
+	// Line by line rather than from lite.head: a long first prompt can push
+	// the first complete entry with a cwd past the head window.
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	reader := bufio.NewReader(f)
+	for {
+		line, err := reader.ReadBytes('\n')
+		if bytes.Contains(line, []byte(`"cwd"`)) {
+			var e entry
+			if json.Unmarshal(line, &e) == nil {
+				if cwd, ok := e.Cwd.(string); ok {
+					return cwd
+				}
+			}
+		}
+		if err != nil {
+			return ""
+		}
+	}
+}
+
+// dirBelongsToProject reports whether any session in projectDir was stored
+// under projectPath, comparing paths in their full sanitized form. A
+// directory with no recorded path does not match.
+func dirBelongsToProject(projectDir, projectPath string) bool {
+	wanted := normCase(sanitizeRE.ReplaceAllString(projectPath, "-"))
+	entries, err := os.ReadDir(projectDir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if filepath.Ext(e.Name()) != ".jsonl" || e.IsDir() {
+			continue
+		}
+		cwd := readSessionProjectPath(filepath.Join(projectDir, e.Name()))
+		if cwd != "" && normCase(sanitizeRE.ReplaceAllString(norm.NFC.String(cwd), "-")) == wanted {
+			return true
+		}
+	}
+	return false
+}
+
+// findProjectDir returns the project directory for a given path, or "".
+//
+// It tolerates hash mismatches for long paths (>200 chars), whose directory
+// suffix older CLI builds computed differently: when the exact match doesn't
+// exist, it falls back to directories with the same 200-char prefix. Two long
+// paths can share that prefix, so a candidate is returned only if its sessions
+// record this path.
 func findProjectDir(projectPath string) string {
 	exact := getProjectDir(projectPath)
 	if info, err := os.Stat(exact); err == nil && info.IsDir() {
@@ -119,15 +229,18 @@ func findProjectDir(projectPath string) string {
 	if len(sanitized) <= maxSanitizedLength {
 		return ""
 	}
-	prefix := sanitized[:maxSanitizedLength]
+	prefix := normCase(sanitized[:maxSanitizedLength] + "-")
 	projectsDir := getProjectsDir()
 	entries, err := os.ReadDir(projectsDir)
 	if err != nil {
 		return ""
 	}
 	for _, e := range entries {
-		if e.IsDir() && strings.HasPrefix(e.Name(), prefix+"-") {
-			return filepath.Join(projectsDir, e.Name())
+		if !strings.HasPrefix(normCase(e.Name()), prefix) {
+			continue
+		}
+		if dir := filepath.Join(projectsDir, e.Name()); dirBelongsToProject(dir, projectPath) {
+			return dir
 		}
 	}
 	return ""
@@ -277,13 +390,10 @@ func extractFirstPromptFromHead(head string) string {
 				}
 				continue
 			}
-			if skipPromptRE.MatchString(result) || skipIDEOpenRE.MatchString(result) || skipIDESelRE.MatchString(result) {
+			if isSkippedFirstPrompt(result) {
 				continue
 			}
-			if len(result) > firstPromptMaxChars {
-				result = strings.TrimRight(result[:firstPromptMaxChars], " \t") + "\u2026"
-			}
-			return result
+			return truncatePrompt(result)
 		}
 	}
 	return commandFallback
@@ -345,8 +455,12 @@ func readSessionLite(path string) *liteSessionFile {
 // Git worktree detection
 // ---------------------------------------------------------------------------
 
-func getWorktreePaths(cwd string) []string {
-	cmd := exec.Command("git", "worktree", "list", "--porcelain")
+// getWorktreePaths returns the worktrees of the repository at cwd. A variable so
+// tests can replace it.
+var getWorktreePaths = func(cwd string) []string {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "worktree", "list", "--porcelain")
 	cmd.Dir = cwd
 	out, err := cmd.Output()
 	if err != nil {
@@ -355,7 +469,7 @@ func getWorktreePaths(cwd string) []string {
 	var paths []string
 	for _, line := range strings.Split(string(out), "\n") {
 		if strings.HasPrefix(line, "worktree ") {
-			paths = append(paths, strings.TrimPrefix(line, "worktree "))
+			paths = append(paths, norm.NFC.String(strings.TrimPrefix(line, "worktree ")))
 		}
 	}
 	return paths
@@ -425,10 +539,12 @@ func parseSessionInfoFromLite(sessionID string, lite *liteSessionFile, projectPa
 		}
 	}
 
+	// created_at from the first ISO timestamp found in the head. Scans the
+	// whole head rather than only the first line because the first record
+	// may be a metadata-only entry (e.g. permission-mode) with no timestamp.
 	var createdAt *int64
-	if ts := extractJSONStringField(firstLine, "timestamp"); ts != "" {
-		if t, err := time.Parse(time.RFC3339Nano, ts); err == nil {
-			ms := t.UnixNano() / int64(time.Millisecond)
+	if ts := extractJSONStringField(head, "timestamp"); ts != "" {
+		if ms, ok := isoToEpochMs(ts); ok {
 			createdAt = &ms
 		}
 	}
@@ -527,73 +643,21 @@ func listSessionsForProject(directory string, limit, offset int, includeWorktree
 		return applySortLimitOffset(sessions, limit, offset)
 	}
 
-	projectsDir := getProjectsDir()
-	caseInsensitive := runtime.GOOS == "windows"
-
-	type indexed struct {
-		wt     string
-		prefix string
-	}
-	var idx []indexed
-	for _, wt := range worktreePaths {
-		s := sanitizePath(wt)
-		p := s
-		if caseInsensitive {
-			p = strings.ToLower(p)
-		}
-		idx = append(idx, indexed{wt: wt, prefix: p})
-	}
-	sort.SliceStable(idx, func(i, j int) bool {
-		return len(idx[i].prefix) > len(idx[j].prefix)
-	})
-
-	allDirents, err := os.ReadDir(projectsDir)
-	if err != nil {
-		projectDir := findProjectDir(canonical)
-		if projectDir == "" {
-			return applySortLimitOffset(nil, limit, offset)
-		}
-		sessions := readSessionsFromDir(projectDir, canonical)
-		return applySortLimitOffset(sessions, limit, offset)
-	}
-
+	// The user's actual directory first (handles subdirectories like
+	// /repo/packages/my-app), then each worktree, resolved the same way as
+	// GetSessionInfo and the mutation helpers resolve them.
 	var allSessions []*SDKSessionInfo
 	seenDirs := make(map[string]bool)
-
-	if canonicalProjectDir := findProjectDir(canonical); canonicalProjectDir != "" {
-		base := filepath.Base(canonicalProjectDir)
-		key := base
-		if caseInsensitive {
-			key = strings.ToLower(key)
-		}
-		seenDirs[key] = true
-		allSessions = append(allSessions, readSessionsFromDir(canonicalProjectDir, canonical)...)
-	}
-
-	for _, entry := range allDirents {
-		if !entry.IsDir() {
+	for _, path := range append([]string{canonical}, worktreePaths...) {
+		projectDir := findProjectDir(path)
+		if projectDir == "" {
 			continue
 		}
-		dirName := entry.Name()
-		key := dirName
-		if caseInsensitive {
-			key = strings.ToLower(key)
-		}
-		if seenDirs[key] {
-			continue
-		}
-		for _, it := range idx {
-			isMatch := key == it.prefix ||
-				(len(it.prefix) >= maxSanitizedLength && strings.HasPrefix(key, it.prefix+"-"))
-			if isMatch {
-				seenDirs[key] = true
-				allSessions = append(allSessions,
-					readSessionsFromDir(filepath.Join(projectsDir, dirName), it.wt)...)
-				break
-			}
+		if key := normCase(filepath.Base(projectDir)); !seenDirs[key] {
+			seenDirs[key] = true
+			allSessions = append(allSessions, readSessionsFromDir(projectDir, path)...)
 		}
 	}
-
 	return applySortLimitOffset(deduplicateBySessionID(allSessions), limit, offset)
 }
 
@@ -754,10 +818,16 @@ func buildConversationChain(entries []transcriptEntry) []transcriptEntry {
 		return nil
 	}
 
+	// byUUID keeps the last entry for a uuid; order lists uuids by first
+	// appearance (file order).
 	byUUID := make(map[string]transcriptEntry, len(entries))
+	order := make([]string, 0, len(entries))
 	entryIndex := make(map[string]int, len(entries))
 	for i, e := range entries {
 		uid, _ := e["uuid"].(string)
+		if _, ok := byUUID[uid]; !ok {
+			order = append(order, uid)
+		}
 		byUUID[uid] = e
 		entryIndex[uid] = i
 	}
@@ -864,7 +934,7 @@ func buildConversationChain(entries []transcriptEntry) []transcriptEntry {
 	for i, j := 0, len(chain)-1; i < j; i, j = i+1, j-1 {
 		chain[i], chain[j] = chain[j], chain[i]
 	}
-	return chain
+	return recoverOrphanedParallelToolResults(byUUID, order, chain, chainSeen)
 }
 
 func isVisibleMessage(entry transcriptEntry) bool {
@@ -884,40 +954,23 @@ func isVisibleMessage(entry transcriptEntry) bool {
 	return true
 }
 
-func toSessionMessage(entry transcriptEntry) *SessionMessage {
+func toSessionMessage(entry transcriptEntry, parentToolUseID, parentAgentID string) *SessionMessage {
 	entryType, _ := entry["type"].(string)
 	uid, _ := entry["uuid"].(string)
 	sid, _ := entry["sessionId"].(string)
 	msg, _ := entry["message"].(map[string]any)
 	return &SessionMessage{
-		Type:      entryType,
-		UUID:      uid,
-		SessionID: sid,
-		Message:   msg,
+		Type:            entryType,
+		UUID:            uid,
+		SessionID:       sid,
+		Message:         msg,
+		ParentToolUseID: parentToolUseID,
+		ParentAgentID:   parentAgentID,
 	}
 }
 
-// GetSessionMessages reads a session's conversation messages from its JSONL
-// transcript file. Returns an empty slice if the session is not found.
-// limit == 0 means unlimited.
-func GetSessionMessages(sessionID, directory string, limit, offset int) []*SessionMessage {
-	if validateUUID(sessionID) == "" {
-		return nil
-	}
-	content := readSessionFile(sessionID, directory)
-	if content == "" {
-		return nil
-	}
-	entries := parseTranscriptEntries(content)
-	chain := buildConversationChain(entries)
-
-	var messages []*SessionMessage
-	for _, e := range chain {
-		if isVisibleMessage(e) {
-			messages = append(messages, toSessionMessage(e))
-		}
-	}
-
+// pageMessages applies offset then limit (limit <= 0 means unlimited).
+func pageMessages(messages []*SessionMessage, limit, offset int) []*SessionMessage {
 	if offset > 0 {
 		if offset >= len(messages) {
 			return nil
@@ -930,3 +983,31 @@ func GetSessionMessages(sessionID, directory string, limit, offset int) []*Sessi
 	return messages
 }
 
+// entriesToSessionMessages builds the conversation chain from parsed
+// entries and applies paging. Shared by the filesystem and store paths.
+func entriesToSessionMessages(entries []transcriptEntry, limit, offset int) []*SessionMessage {
+	chain := buildConversationChain(entries)
+	var messages []*SessionMessage
+	for _, e := range chain {
+		if isVisibleMessage(e) {
+			messages = append(messages, toSessionMessage(e, "", ""))
+		}
+	}
+	return pageMessages(messages, limit, offset)
+}
+
+// GetSessionMessages reads a session's conversation messages from its JSONL
+// transcript file. Returns an empty slice if the session is not found.
+// A turn that ran tools in parallel is returned whole: every tool_use and
+// every tool_result, not only the ones on the branch the conversation
+// continued from. limit == 0 means unlimited.
+func GetSessionMessages(sessionID, directory string, limit, offset int) []*SessionMessage {
+	if validateUUID(sessionID) == "" {
+		return nil
+	}
+	content := readSessionFile(sessionID, directory)
+	if content == "" {
+		return nil
+	}
+	return entriesToSessionMessages(parseTranscriptEntries(content), limit, offset)
+}

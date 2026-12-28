@@ -3,6 +3,7 @@ package claudeagent
 import (
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // ClaudeSDKError is the base error type for all SDK errors.
@@ -78,6 +79,123 @@ func NewProcessError(message string, exitCode int, stderr string) *ProcessError 
 		ExitCode: exitCode,
 		Stderr:   stderr,
 	}
+}
+
+// ResultError is returned when the CLI exits after reporting a terminal error
+// result.
+//
+// The CLI ends a failed run by emitting a result message with is_error true
+// (delivered to you as a *ResultMessage) and then exiting non-zero. This error
+// replaces the bare "exit code 1" ProcessError for that case and carries the
+// result's payload, so callers can branch on why the run failed without
+// string matching:
+//
+//	var re *claudeagent.ResultError
+//	if errors.As(err, &re) {
+//	    if re.TerminalReason == "api_error" { retry() }
+//	    if re.Subtype == "error_max_turns" { ... }
+//	}
+//
+// errors.As(err, &processErr) with a *ProcessError target also matches a
+// *ResultError, so existing ProcessError handling keeps working.
+type ResultError struct {
+	ProcessError
+	// Subtype is the result subtype ("error_max_turns",
+	// "error_during_execution", ... — or "success" when the agent loop
+	// completed but the last turn was an API error).
+	Subtype string
+	// Errors are the error strings reported by the CLI (may be empty).
+	Errors []string
+	// Result is the result text, if any. For API failures this holds the
+	// "API Error: ..." prose.
+	Result string
+	// APIErrorStatus is the HTTP status of the failing API call, if any.
+	APIErrorStatus *int
+	// TerminalReason says why the run ended (e.g. "api_error",
+	// "max_turns"), if reported by the CLI.
+	TerminalReason string
+	// SessionID is the session the result belongs to, if reported.
+	SessionID string
+	// Data is the raw result message payload as emitted by the CLI.
+	Data map[string]any
+}
+
+// As lets errors.As match a *ResultError against a **ProcessError target.
+func (e *ResultError) As(target any) bool {
+	if pe, ok := target.(**ProcessError); ok {
+		*pe = &e.ProcessError
+		return true
+	}
+	return false
+}
+
+// newResultError builds a ResultError from a result message payload.
+func newResultError(data map[string]any, exitCode int) *ResultError {
+	text := "Claude Code returned an error result: " + errorResultText(data)
+	e := &ResultError{
+		ProcessError: ProcessError{
+			ClaudeSDKError: ClaudeSDKError{Message: text},
+			ExitCode:       exitCode,
+		},
+		Data:   data,
+		Errors: normalizeResultErrors(data["errors"]),
+	}
+	e.Subtype, _ = data["subtype"].(string)
+	e.Result, _ = data["result"].(string)
+	e.TerminalReason, _ = data["terminal_reason"].(string)
+	e.SessionID, _ = data["session_id"].(string)
+	if f, ok := data["api_error_status"].(float64); ok {
+		n := int(f)
+		e.APIErrorStatus = &n
+	}
+	return e
+}
+
+// normalizeResultErrors normalizes the errors field of a result frame to
+// clean strings. The CLI emits a list of strings; a bare string is tolerated
+// and non-string or blank entries are dropped.
+func normalizeResultErrors(raw any) []string {
+	var items []any
+	switch v := raw.(type) {
+	case string:
+		items = []any{v}
+	case []any:
+		items = v
+	case []string:
+		for _, s := range v {
+			items = append(items, s)
+		}
+	default:
+		return nil
+	}
+	var out []string
+	for _, item := range items {
+		if s, ok := item.(string); ok {
+			if s = strings.TrimSpace(s); s != "" {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
+// errorResultText picks the most informative text from a result frame with
+// is_error: errors[], then result, then a non-success subtype, then the HTTP
+// status.
+func errorResultText(message map[string]any) string {
+	if errs := normalizeResultErrors(message["errors"]); len(errs) > 0 {
+		return strings.Join(errs, "; ")
+	}
+	if result, ok := message["result"].(string); ok && strings.TrimSpace(result) != "" {
+		return strings.TrimSpace(result)
+	}
+	if subtype, ok := message["subtype"].(string); ok && subtype != "" && subtype != "success" {
+		return subtype
+	}
+	if status, ok := message["api_error_status"]; ok && status != nil {
+		return fmt.Sprintf("API error (HTTP %v)", status)
+	}
+	return "unknown error"
 }
 
 // JSONDecodeError indicates a JSON decoding error.

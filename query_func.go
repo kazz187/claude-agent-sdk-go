@@ -3,8 +3,7 @@ package claudeagent
 import (
 	"context"
 	"encoding/json"
-	"os"
-	"strconv"
+	"errors"
 	"time"
 )
 
@@ -17,6 +16,15 @@ type QueryResult struct {
 // RunQuery executes a one-shot query to Claude and returns a channel of messages.
 // This is a convenience function for simple queries that don't require
 // bidirectional communication.
+//
+// Errors arrive on the error channel only after every message before them
+// has been received from the message channel. When the CLI ends a failed run
+// with an error result, the ResultMessage is delivered first and then a
+// *ResultError carrying its payload.
+//
+// Hooks, SDK MCP servers and a CanUseTool callback keep stdin open until the
+// run ends (the CLI reports "idle"), so follow-up turns woken by background
+// agents can still be served.
 //
 // For more control over the conversation, use ClaudeSDKClient instead.
 func RunQuery(ctx context.Context, prompt string, options *ClaudeAgentOptions) (<-chan Message, <-chan error) {
@@ -32,17 +40,16 @@ func RunQuery(ctx context.Context, prompt string, options *ClaudeAgentOptions) (
 			opts = *options
 		}
 
-		// Validate and configure permission settings
-		if opts.CanUseTool != nil {
-			if opts.PermissionPromptToolName != "" {
-				errChan <- NewCLIConnectionError("CanUseTool callback cannot be used with PermissionPromptToolName", nil)
-				return
-			}
-			opts.PermissionPromptToolName = "stdio"
+		configured, materialized, err := prepareSession(ctx, opts, false)
+		if err != nil {
+			errChan <- err
+			return
 		}
+		// Runs last: the subprocess must be gone before its temp config dir.
+		defer materialized.cleanup()
 
 		// Create subprocess transport (always streaming mode)
-		transport := NewSubprocessTransport("", opts)
+		transport := NewSubprocessTransport("", configured)
 
 		if err := transport.Connect(ctx); err != nil {
 			errChan <- err
@@ -50,28 +57,12 @@ func RunQuery(ctx context.Context, prompt string, options *ClaudeAgentOptions) (
 		}
 		defer transport.Close()
 
-		// Extract SDK MCP servers
-		sdkMcpServers := make(map[string]*SdkMcpServer)
+		// The initialize timeout only covers the CLI startup handshake; it is
+		// separate from how long stdin stays open for the control protocol.
+		initTimeout := initTimeoutFromEnv("CLAUDE_CODE_INIT_TIMEOUT", false)
 
-		// Calculate initialize timeout.
-		// This is separate from CLAUDE_CODE_STREAM_CLOSE_TIMEOUT which controls
-		// how long stdin stays open for the control protocol. The initialize
-		// timeout only covers the CLI startup handshake and should remain short.
-		initTimeout := 60 * time.Second
-		if timeoutStr := os.Getenv("CLAUDE_CODE_INIT_TIMEOUT"); timeoutStr != "" {
-			if ms, err := strconv.ParseInt(timeoutStr, 10, 64); err == nil {
-				initTimeout = time.Duration(ms) * time.Millisecond
-			}
-		}
-
-		// Create Query with full options
-		query := NewQuery(transport, true, QueryOptions{
-			CanUseTool:        opts.CanUseTool,
-			Hooks:             opts.Hooks,
-			SdkMcpServers:     sdkMcpServers,
-			Agents:            opts.Agents,
-			InitializeTimeout: initTimeout,
-		})
+		query := NewQuery(transport, true, buildQueryOptions(configured, initTimeout))
+		attachMirror(query, configured, opts.Env, materialized)
 
 		// Start reading messages
 		if err := query.Start(ctx); err != nil {
@@ -93,7 +84,8 @@ func RunQuery(ctx context.Context, prompt string, options *ClaudeAgentOptions) (
 				Role:    MessageRoleUser,
 				Content: prompt,
 			},
-			SessionID: "default",
+			SessionID:      "default",
+			ClientComposed: configured.VerbatimPrompts,
 		}
 
 		data, err := json.Marshal(message)
@@ -102,37 +94,15 @@ func RunQuery(ctx context.Context, prompt string, options *ClaudeAgentOptions) (
 			return
 		}
 
+		query.beginPrompt()
 		if err := transport.Write(ctx, string(data)+"\n"); err != nil {
 			errChan <- err
 			return
 		}
 
-		// If we have SDK MCP servers, hooks, or CanUseTool callback, wait for first result
-		// before ending input. CanUseTool needs stdin open for control protocol responses.
-		hasHooks := len(opts.Hooks) > 0
-		hasSdkMcp := len(sdkMcpServers) > 0
-		hasCanUseTool := opts.CanUseTool != nil
-		if hasSdkMcp || hasHooks || hasCanUseTool {
-			// Let StreamInput handle the wait
-			go func() {
-				streamCloseTimeout := 60 * time.Second
-				if timeoutStr := os.Getenv("CLAUDE_CODE_STREAM_CLOSE_TIMEOUT"); timeoutStr != "" {
-					if ms, err := strconv.ParseInt(timeoutStr, 10, 64); err == nil {
-						streamCloseTimeout = time.Duration(ms) * time.Millisecond
-					}
-				}
-				timer := time.NewTimer(streamCloseTimeout)
-				defer timer.Stop()
-				select {
-				case <-query.firstResultChan:
-				case <-timer.C:
-				case <-ctx.Done():
-				}
-				transport.EndInput()
-			}()
-		} else {
-			transport.EndInput()
-		}
+		// Close stdin once the run is over. Hooks, SDK MCP servers and
+		// CanUseTool keep it open until then for control responses.
+		go func() { _ = query.WaitForResultAndEndInput() }()
 
 		// Read and parse messages
 		rawMsgChan := query.ReceiveMessages()
@@ -142,23 +112,27 @@ func RunQuery(ctx context.Context, prompt string, options *ClaudeAgentOptions) (
 			select {
 			case <-ctx.Done():
 				return
-			case err, ok := <-queryErrChan:
-				if ok && err != nil {
-					// Check if it's a process error with exit code 0 (normal termination)
-					if pe, ok := err.(*ProcessError); ok && pe.ExitCode == 0 {
-						return
-					}
-					errChan <- err
-					return
-				}
 			case rawMsg, ok := <-rawMsgChan:
 				if !ok {
+					// Query reports a fatal error just before closing the
+					// message channel. Reading it only now keeps it behind
+					// every message, however slow the consumer is. Exit
+					// code 0 is a normal termination.
+					if err := pendingError(queryErrChan); err != nil {
+						var pe *ProcessError
+						if !errors.As(err, &pe) || pe.ExitCode != 0 {
+							deliverFatal(ctx, msgChan, errChan, err)
+						}
+					}
 					return
 				}
 
 				msg, err := ParseMessage(rawMsg)
 				if err != nil {
-					errChan <- err
+					select {
+					case errChan <- err:
+					default: // the consumer is not reading errors
+					}
 					continue
 				}
 
@@ -193,23 +167,66 @@ func RunQuerySync(ctx context.Context, prompt string, options *ClaudeAgentOption
 		case <-ctx.Done():
 			return result, ctx.Err()
 		case err, ok := <-errChan:
-			if ok && err != nil {
+			if !ok {
+				errChan = nil
+				continue
+			}
+			if err != nil {
 				// MessageParseError is non-fatal: skip unparseable messages
 				// (e.g. user messages echoed back in a newer CLI format).
-				if _, isParseErr := err.(*MessageParseError); isParseErr {
+				var parseErr *MessageParseError
+				if errors.As(err, &parseErr) {
 					continue
 				}
 				return result, err
 			}
 		case msg, ok := <-msgChan:
 			if !ok {
-				return result, nil
+				// Both channels may have been ready; don't lose the error.
+				if err := pendingError(errChan); err != nil {
+					var parseErr *MessageParseError
+					if !errors.As(err, &parseErr) {
+						return result, err
+					}
+				}
+				return result, ctx.Err()
 			}
 			result.Messages = append(result.Messages, msg)
 
 			if rm, ok := msg.(*ResultMessage); ok {
 				result.Result = rm
+				// Give the CLI a moment to exit so the subprocess and any
+				// temporary resume config dir (which holds a credentials
+				// copy) are cleaned up before returning.
+				drainUntilClosed(ctx, msgChan, errChan, postResultDrainTimeout)
 				return result, nil
+			}
+		}
+	}
+}
+
+// postResultDrainTimeout bounds how long RunQuerySync waits after the result
+// for the query to shut down.
+const postResultDrainTimeout = 10 * time.Second
+
+// drainUntilClosed discards messages and errors until both channels are
+// closed, ctx is done, or timeout passes.
+func drainUntilClosed(ctx context.Context, msgChan <-chan Message, errChan <-chan error, timeout time.Duration) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for msgChan != nil || errChan != nil {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			return
+		case _, ok := <-msgChan:
+			if !ok {
+				msgChan = nil
+			}
+		case _, ok := <-errChan:
+			if !ok {
+				errChan = nil
 			}
 		}
 	}
