@@ -256,3 +256,27 @@ func TestSettingsInExtraArgs(t *testing.T) {
 	}
 	tsyncBuildErr(t, ClaudeAgentOptions{Sandbox: on, ExtraArgs: extra(tsyncPtr(filepath.Join(dir, "missing.json")))})
 }
+
+// Ultracode is merged like the sandbox option: files are read relative to Cwd,
+// and ExtraArgs["settings"] is not sent as a second flag.
+func TestUltracodeSettings(t *testing.T) {
+	dir := sbDir(t)
+	if err := os.WriteFile(filepath.Join(dir, "app.json"), []byte(`{"model":"a","sandbox":{"enabled":true}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, opts := range []ClaudeAgentOptions{
+		{Ultracode: true, Cwd: dir, Settings: "app.json"},
+		{Ultracode: true, Cwd: dir, ExtraArgs: map[string]*string{"settings": tsyncPtr("app.json")}},
+	} {
+		cmd := tsyncBuild(t, opts)
+		if n := strings.Count(strings.Join(cmd, " "), "--settings"); n != 1 {
+			t.Errorf("--settings sent %d times", n)
+		}
+		got := sbObj(t, tsyncTwoArgValue(t, cmd, "--settings"))
+		if got["ultracode"] != true || got["model"] != "a" || got["sandbox"].(map[string]any)["enabled"] != true {
+			t.Errorf("settings = %v", got)
+		}
+	}
+	cmd := tsyncBuild(t, ClaudeAgentOptions{Ultracode: true, Sandbox: &SandboxSettings{Enabled: true}})
+	tsyncJSONEqual(t, tsyncTwoArgValue(t, cmd, "--settings"), `{"ultracode":true,"sandbox":{"enabled":true}}`)
+}

@@ -659,7 +659,7 @@ func (t *SubprocessTransport) buildCommand() ([]string, error) {
 	}
 	sort.Strings(extraFlags)
 	for _, flag := range extraFlags {
-		if flag == "settings" && t.options.Sandbox != nil {
+		if flag == "settings" && t.mergesSettings() {
 			// buildSettingsValue handles it; a second --settings flag would
 			// replace its value.
 			continue

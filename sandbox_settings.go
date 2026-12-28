@@ -1,6 +1,7 @@
 package claudeagent
 
-// Combining ClaudeAgentOptions.Sandbox with ClaudeAgentOptions.Settings.
+// Combining ClaudeAgentOptions.Sandbox and Ultracode with
+// ClaudeAgentOptions.Settings.
 //
 // Ported from claude-agent-sdk-python/_internal/transport/subprocess_cli.py.
 
@@ -37,16 +38,22 @@ var sandboxCombinedLists = map[string]bool{
 // certificate and key pair, so mixing halves from two places would be wrong.
 var sandboxReplacedWhole = map[string]bool{"ripgrep": true, "network.tlsTerminate": true}
 
-// buildSettingsValue builds the --settings value, merging sandbox settings
-// in if provided. Settings that can't be loaded are an error: launching
+// mergesSettings reports whether an option has to be merged into the
+// settings, which are then sent as JSON text.
+func (t *SubprocessTransport) mergesSettings() bool {
+	return t.options.Sandbox != nil || t.options.Ultracode
+}
+
+// buildSettingsValue builds the --settings value, merging the sandbox and
+// ultracode settings in if provided. Settings that can't be loaded are an error: launching
 // without them would drop the caller's permission rules and hooks.
 //
-// With Sandbox set, ExtraArgs["settings"] is used when Settings is empty, and
+// With either set, ExtraArgs["settings"] is used when Settings is empty, and
 // buildCommand does not send it as a flag of its own: Claude Code reads only
 // the last --settings flag, so a second one would replace this value.
 func (t *SubprocessTransport) buildSettingsValue() (string, error) {
 	settings := t.options.Settings
-	if t.options.Sandbox == nil {
+	if !t.mergesSettings() {
 		return settings, nil
 	}
 	if settings == "" {
@@ -55,9 +62,12 @@ func (t *SubprocessTransport) buildSettingsValue() (string, error) {
 		}
 	}
 
-	option, err := toJSONObject(t.options.Sandbox)
-	if err != nil {
-		return "", NewCLIConnectionError("failed to load settings", err)
+	var option map[string]any
+	var err error
+	if t.options.Sandbox != nil {
+		if option, err = toJSONObject(t.options.Sandbox); err != nil {
+			return "", NewCLIConnectionError("failed to load settings", err)
+		}
 	}
 
 	obj := map[string]any{}
@@ -79,7 +89,12 @@ func (t *SubprocessTransport) buildSettingsValue() (string, error) {
 			makePathsAbsolute(obj, filepath.Dir(settingsFile), option)
 		}
 	}
-	obj["sandbox"] = mergeSandboxSettings(obj["sandbox"], option, t.homeDir())
+	if option != nil {
+		obj["sandbox"] = mergeSandboxSettings(obj["sandbox"], option, t.homeDir())
+	}
+	if t.options.Ultracode {
+		obj["ultracode"] = true
+	}
 	if settingsFile != "" {
 		t.protectSettingsFile(obj, settingsFile)
 	}
