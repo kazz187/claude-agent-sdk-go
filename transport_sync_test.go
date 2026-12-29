@@ -1142,7 +1142,7 @@ func tsyncEnvMap(t *testing.T, env []string) map[string]string {
 
 func tsyncBuildEnv(t *testing.T, opts ClaudeAgentOptions) map[string]string {
 	t.Helper()
-	return tsyncEnvMap(t, tsyncTransport(t, opts).buildEnv())
+	return tsyncEnvMap(t, tsyncTransport(t, opts).buildEnv(context.Background()))
 }
 
 func TestEnvBasics(t *testing.T) {

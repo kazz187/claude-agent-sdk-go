@@ -2,7 +2,7 @@
 
 A Go SDK for interacting with Claude Code, providing programmatic access to Claude's agentic capabilities.
 
-This SDK is a Go port of the official [claude-agent-sdk-python](https://github.com/anthropics/claude-agent-sdk-python), currently in sync with **v0.2.205**. Python-only concerns (anyio/trio, the `mcp` library bridge, OpenTelemetry propagation, the bundled CLI) are not ported.
+This SDK is a Go port of the official [claude-agent-sdk-python](https://github.com/anthropics/claude-agent-sdk-python), currently in sync with **v0.2.205**. Python-only concerns (anyio/trio, the `mcp` library bridge, the bundled CLI) are not ported.
 
 ## Features
 
@@ -194,6 +194,21 @@ if errors.As(err, &re) {
 ```
 
 `errors.As(err, &processErr)` with a `*claude.ProcessError` target also matches a `*ResultError`.
+
+### Distributed Tracing
+
+When the context passed to `RunQuery`, `RunQuerySync` or `ClaudeSDKClient.Connect` carries an active OpenTelemetry span, the SDK hands its W3C trace context to the CLI as `TRACEPARENT` / `TRACESTATE`, so the CLI's spans join your trace. No propagator needs to be registered.
+
+```go
+ctx, span := tracer.Start(ctx, "review")
+defer span.End()
+
+messages, errs := claudeagent.RunQuery(ctx, prompt, options)
+```
+
+- The CLI exports spans only when its own telemetry is configured (for example `CLAUDE_CODE_ENABLE_TELEMETRY=1`, `CLAUDE_CODE_ENHANCED_TELEMETRY_BETA=1`, `OTEL_TRACES_EXPORTER=otlp` and `OTEL_EXPORTER_OTLP_ENDPOINT` in `Env`).
+- The context is read once, when the CLI starts: every turn of a `ClaudeSDKClient` belongs to the span given to `Connect`.
+- `TRACEPARENT` set in `Env` turns this off. Without an active span, values inherited from the process environment are passed on unchanged.
 
 ### Session Store
 
