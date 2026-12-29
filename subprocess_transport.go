@@ -735,7 +735,8 @@ func asSystemPromptPreset(sp any) *SystemPromptPreset {
 //     options.Env); an inherited derived app label is dropped.
 //   - CLAUDE_CODE_SDK_READS_SESSION_STATE=1 asks for the session state frames
 //     Query reads, unless the caller chose a value.
-func (t *SubprocessTransport) buildEnv() []string {
+//   - TRACEPARENT / TRACESTATE carry the OpenTelemetry span active in ctx.
+func (t *SubprocessTransport) buildEnv(ctx context.Context) []string {
 	env := make(map[string]string, len(os.Environ())+len(t.options.Env)+6)
 	var order []string
 	set := func(k, v string) {
@@ -768,6 +769,23 @@ func (t *SubprocessTransport) buildEnv() []string {
 	delete(env, derivedClientAppEnv)
 	if t.options.ClientApp != nil {
 		set(explicitClientAppEnv, *t.options.ClientApp)
+	}
+
+	// Without an active span, inherited values pass through. With one, the
+	// inherited pair is replaced as a whole, so that a stale TRACESTATE never
+	// accompanies the new TRACEPARENT.
+	if tc := traceContextEnv(ctx, t.options.Env); tc != nil {
+		for _, k := range []string{traceparentEnv, tracestateEnv} {
+			if _, ok := t.options.Env[k]; !ok {
+				delete(env, k)
+			}
+		}
+		for k, v := range tc {
+			env[k] = v
+			if !slices.Contains(order, k) {
+				order = append(order, k)
+			}
+		}
 	}
 
 	hasSessionStateKey := false
@@ -827,7 +845,7 @@ func (t *SubprocessTransport) Connect(ctx context.Context) error {
 
 	t.cmd = exec.CommandContext(ctx, cmdArgs[0], cmdArgs[1:]...)
 	setProcGroup(t.cmd)
-	t.cmd.Env = t.buildEnv()
+	t.cmd.Env = t.buildEnv(ctx)
 	if t.options.Cwd != "" {
 		t.cmd.Dir = t.options.Cwd
 	}
